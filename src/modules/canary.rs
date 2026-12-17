@@ -1113,7 +1113,9 @@ mod tests {
         let p = d.join("dump.sql");
         let ps = p.to_string_lossy().to_string();
         assert_eq!(deploy_one(&p, "abc").deployed.len(), 1);
-        std::fs::remove_file(&p).unwrap();
+        // El original sigue vivo con otro nombre para que el sistema de
+        // ficheros no reutilice su inodo en el nuevo.
+        std::fs::rename(&p, d.join("original.sql")).unwrap();
         std::fs::write(&p, "abc").unwrap();
         let r = remove(std::slice::from_ref(&ps));
         assert_eq!(r.kept_modified, vec![ps.clone()]);
