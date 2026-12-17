@@ -11,3 +11,4 @@ pub mod commands;
 
 pub mod compromise;
 pub mod sys;
+pub mod quarantine;

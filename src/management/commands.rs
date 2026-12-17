@@ -181,6 +181,14 @@ pub fn register(
     registry.register("compromise_review", move |_payload, _progress| async move {
         super::compromise::handle().await
     });
+
+    registry.register("quarantine_enable", move |payload, _progress| async move {
+        super::quarantine::handle_enable(payload).await
+    });
+
+    registry.register("quarantine_disable", move |_payload, _progress| async move {
+        super::quarantine::handle_disable().await
+    });
 }
 
 mod update_now {
