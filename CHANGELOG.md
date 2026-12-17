@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Databases without a password (DB-001)**: Redis, Memcached, MongoDB, Elasticsearch, PostgreSQL and MySQL/MariaDB on the server are tried locally without credentials. If one lets you in, the finding is critical when it listens beyond localhost and high otherwise. Nothing is read from the database.
+- **Forgotten dumps and backups (HYG-001)**: `.sql`, `.dump`, `.bak`, `.tar.gz`, `.zip` and similar files over 1 MB left in web roots or untouched for 30 days in `/var/www`, `/srv`, `/home`, `/root`, `/opt` and `/tmp`. Only name, size and date are checked.
+- **Shared root key (KEY-001)**: The same SSH key logs in as root and as another user who can become root, so one stolen key opens both.
+- **Root login from CI (KEY-002)**: Root, or a user who can become root, logs in with a key from a GitHub Actions runner address. The ranges are built into the agent (`rules/ci_ranges.json`) and can be replaced with `/etc/ferro-sentry/rules/ci_ranges.json`; the agent never downloads them.
+- **Decoy files (CAN-FILE)**: The panel can place decoy files (`canary_deploy`, `canary_list`, `canary_remove`). Opening one raises a critical finding within a second, with the process and user when the kernel provides them (fanotify, or inotify as a fallback).
+- **Incident response commands**: `compromise_review` (one report of users, keys, cron, services, processes, ports, `ld.so.preload`, changed system binaries and recent logins), `forensic_snapshot` (a snapshot of up to 1 MB with secret-looking arguments masked) and `quarantine_enable`/`quarantine_disable` (block incoming traffic except Tailscale, SSH from allowed addresses and chosen ports; refuses if it would leave the server unreachable, and restores the previous firewall).
+
+### Fixed
+- **SSH audit**: Without root, the files are now read the way sshd reads them: each `Include` in its place and `Match` blocks not taken as global. Every SSH finding now says whether the value is effective (`sshd -T`) or read from files, and which file sets it, so a `50-cloud-init.conf` that turns password login back on is named in the finding.
+
 ## [0.2.33] - 2026-11-27
 
 ### Added
