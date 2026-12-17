@@ -1,4 +1,5 @@
 pub mod auth_monitor;
+pub mod db_exposure;
 pub mod fim;
 pub mod firewall_auditor;
 pub mod intrusion_prevention_auditor;
@@ -6,6 +7,7 @@ pub mod permission_auditor;
 pub mod persistence_hunter;
 pub mod port_scanner;
 pub mod process_sentinel;
+pub mod procnet;
 pub mod secrets_auditor;
 pub mod ssh_auditor;
 pub mod ssl_auditor;

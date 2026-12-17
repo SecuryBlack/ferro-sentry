@@ -119,6 +119,24 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
                     }
                 }
 
+                // ─── DB Exposure (bases de datos sin contraseña) ───
+                tracing::info!("Ejecutando DB Exposure…");
+                match modules::db_exposure::scan(&engine).await {
+                    Ok(findings) => {
+                        tracing::info!(count = findings.len(), "DB Exposure completado");
+                        for event in findings {
+                            if let Some(event) = engine.process(event).await {
+                                if let Err(e) = output.send(event).await {
+                                    tracing::error!(error = %e, "Error enviando evento de DB Exposure");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "DB Exposure falló");
+                    }
+                }
+
                 // ─── Vulnerability Scanner (Fase 1/3) ───
                 tracing::info!("Ejecutando Vulnerability Scanner…");
                 match modules::vuln_scanner::scan(&engine).await {
