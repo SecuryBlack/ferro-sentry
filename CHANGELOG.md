@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Decoy files (CAN-FILE)**: The panel can place decoy files (`canary_deploy`, `canary_list`, `canary_remove`). Opening one raises a critical finding within a second, with the process and user when the kernel provides them (fanotify, or inotify as a fallback).
 - **Incident response commands**: `compromise_review` (one report of users, keys, cron, services, processes, ports, `ld.so.preload`, changed system binaries and recent logins), `forensic_snapshot` (a snapshot of up to 1 MB with secret-looking arguments masked) and `quarantine_enable`/`quarantine_disable` (block incoming traffic except Tailscale, SSH from allowed addresses and chosen ports; refuses if it would leave the server unreachable, and restores the previous firewall).
 
+### Security
+- **Decoy files**: Decoys are created and removed through file descriptors (the folder is opened without following symlinks, the file is created with `O_EXCL|O_NOFOLLOW` and its owner set with `fchown`), so the owner of the folder cannot redirect the root-run write or `chown` to another file. A decoy is matched by device and inode, so opening it through a hard link or after a rename is still reported.
+- **Agent state**: `/var/lib/ferro-sentry` is now `0700` (also when an earlier version created it `0755`) and its files are written `0600` atomically, so other users cannot read which files are decoys or the saved firewall.
+- **Forensic snapshot**: More secrets are masked: `sshpass -p`, `redis-cli -a`, `mysql -p9…`, `curl -u user:pass`, `curl -H "Authorization: …"` and other credential headers, and `key=value` arguments with secret-looking keys.
+- **Quarantine**: Two activations at the same time can no longer overwrite the saved firewall; the second one answers that the quarantine is already active. With ufw, a temporary barrier keeps the server closed while ufw is reset. With the iptables fallback and no `ip6tables`, it refuses when the server has public IPv6 addresses.
+- **Databases without a password**: MySQL/MariaDB is tried with an invented user instead of `root`, so a failed try never counts towards locking out a real account, and PostgreSQL is tried as `postgres` only over loopback.
+
 ### Fixed
 - **SSH audit**: Without root, the files are now read the way sshd reads them: each `Include` in its place and `Match` blocks not taken as global. Every SSH finding now says whether the value is effective (`sshd -T`) or read from files, and which file sets it, so a `50-cloud-init.conf` that turns password login back on is named in the finding.
 
