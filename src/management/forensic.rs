@@ -70,6 +70,8 @@ const SECRET_WORDS: &[&str] = &[
     "private",
     "access_key",
     "access-key",
+    "bearer",
+    "cookie",
 ];
 
 fn secret_name(name: &str) -> bool {
@@ -77,36 +79,160 @@ fn secret_name(name: &str) -> bool {
     SECRET_WORDS.iter().any(|w| n.contains(w))
 }
 
+/// Cabecera HTTP con credenciales (`Authorization: Bearer …`,
+/// `X-Api-Key: …`, `Cookie: …`).
+fn secret_header(h: &str) -> bool {
+    let n = h.to_ascii_lowercase();
+    [
+        "authorization",
+        "bearer",
+        "basic",
+        "token",
+        "api-key",
+        "apikey",
+        "api_key",
+        "cookie",
+        "secret",
+        "pass",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+}
+
+fn redact_header(h: &str) -> String {
+    if !secret_header(h) {
+        return h.to_string();
+    }
+    match h.split_once(':') {
+        Some((name, _)) => format!("{name}: ***"),
+        None => "***".to_string(),
+    }
+}
+
+/// `usuario:contraseña` (curl `-u`) pierde la contraseña.
+fn redact_userpass(v: &str) -> String {
+    match v.split_once(':') {
+        Some((user, _)) => format!("{user}:***"),
+        None => v.to_string(),
+    }
+}
+
+/// Un puerto (`ssh -p 2222`, `-p5432`) no es un secreto.
+fn is_port(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 5
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && v.parse::<u32>().is_ok_and(|n| n <= 65535)
+}
+
+/// Qué hacer con el argumento que sigue a una opción.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    Keep,
+    /// Entero (`--password X`).
+    Hide,
+    /// Valor de `-p`/`-a` suelto: se tapa salvo que sea un puerto, otra
+    /// opción o una ruta absoluta (`ssh -p 22`, `mkdir -p /x`, `nginx -p /`).
+    HideShort,
+    /// `-u usuario:contraseña`.
+    UserPass,
+    /// `-H "Authorization: …"`.
+    Header,
+}
+
 /// Tapa los valores secretos de una línea de órdenes (argumentos ya
-/// separados). `--password=x`, `PGPASSWORD=x` y `--token x` pasan a `***`;
-/// `scheme://user:pass@host` pierde la contraseña; `-p<algo>` (mysql) también.
+/// separados): `--password=x`, `PGPASSWORD=x`, `--token x`, `sshpass -p x`,
+/// `redis-cli -a x`, `mysql -px`, `curl -u user:pass`, `curl -H
+/// "Authorization: Bearer x"` y `scheme://user:pass@host`.
 pub fn redact_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
-    let mut hide_next = false;
+    let mut next = Next::Keep;
     for a in args {
-        if hide_next {
-            out.push("***".to_string());
-            hide_next = false;
-            continue;
-        }
-        let mut a = redact_url_password(a);
-        if let Some((k, _)) = a.split_once('=') {
-            if secret_name(k) {
-                a = format!("{k}=***");
+        let pending = std::mem::replace(&mut next, Next::Keep);
+        match pending {
+            Next::Hide => {
+                out.push("***".to_string());
+                continue;
             }
-        } else if a.starts_with('-') && secret_name(a.trim_start_matches('-')) {
-            hide_next = true;
-        } else if a.len() > 2
-            && a.starts_with("-p")
-            && !a.starts_with("--")
-            && a.chars().nth(2).is_some_and(|c| !c.is_ascii_digit())
-        {
-            // `mysql -pSECRETO`; `-p5432` (un puerto) se deja.
-            a = "-p***".to_string();
+            Next::HideShort => {
+                if is_port(a) || a.starts_with('-') || a.starts_with('/') {
+                    // No era un valor secreto: se trata como un argumento más.
+                } else {
+                    out.push("***".to_string());
+                    continue;
+                }
+            }
+            Next::UserPass => {
+                out.push(redact_url_password(&redact_userpass(a)));
+                continue;
+            }
+            Next::Header => {
+                out.push(redact_header(a));
+                continue;
+            }
+            Next::Keep => {}
         }
-        out.push(a);
+        let a = redact_url_password(a);
+        out.push(redact_one(&a, &mut next));
     }
     out
+}
+
+fn redact_one(a: &str, next: &mut Next) -> String {
+    match a {
+        "-p" | "-a" => {
+            *next = Next::HideShort;
+            return a.to_string();
+        }
+        "-u" | "--user" => {
+            *next = Next::UserPass;
+            return a.to_string();
+        }
+        "-H" | "--header" | "--proxy-header" => {
+            *next = Next::Header;
+            return a.to_string();
+        }
+        _ => {}
+    }
+    if let Some(v) = a.strip_prefix("-H") {
+        // `-HAuthorization: Bearer x`
+        return format!("-H{}", redact_header(v));
+    }
+    if a.starts_with("--") {
+        if let Some((k, v)) = a.split_once('=') {
+            return match k {
+                "--header" | "--proxy-header" => format!("{k}={}", redact_header(v)),
+                "--user" => format!("{k}={}", redact_userpass(v)),
+                _ if secret_name(k) => format!("{k}=***"),
+                _ => a.to_string(),
+            };
+        }
+        if secret_name(a.trim_start_matches('-')) {
+            *next = Next::Hide;
+        }
+        return a.to_string();
+    }
+    if let Some(v) = a.strip_prefix("-u").filter(|v| v.contains(':')) {
+        // `curl -uuser:pass`; `mysql -uroot` se deja.
+        return format!("-u{}", redact_userpass(v));
+    }
+    if let Some(v) = a.strip_prefix("-p").filter(|v| !v.is_empty()) {
+        // `mysql -pSECRETO` o `-p9Secret`; `-p5432` (un puerto) se deja.
+        return if is_port(v) {
+            a.to_string()
+        } else {
+            "-p***".to_string()
+        };
+    }
+    if let Some((k, _)) = a.split_once('=') {
+        // `PGPASSWORD=x`, `-Dpassword=x`, `api_token=x`.
+        if secret_name(k) {
+            return format!("{k}=***");
+        }
+    } else if a.starts_with('-') && secret_name(a.trim_start_matches('-')) {
+        *next = Next::Hide;
+    }
+    a.to_string()
 }
 
 fn redact_url_password(a: &str) -> String {
@@ -352,6 +478,108 @@ mod tests {
                 "psql",
                 "postgres://app:***@db:5432/x",
                 "https://example.com/a@b"
+            ])
+        );
+    }
+
+    #[test]
+    fn tapa_secretos_de_clientes() {
+        // sshpass y redis-cli.
+        assert_eq!(
+            redact_args(&v(&[
+                "sshpass", "-p", "Hunter2", "ssh", "-p", "2222", "a@b"
+            ])),
+            v(&["sshpass", "-p", "***", "ssh", "-p", "2222", "a@b"])
+        );
+        assert_eq!(
+            redact_args(&v(&["redis-cli", "-a", "s3cr3t", "-h", "127.0.0.1"])),
+            v(&["redis-cli", "-a", "***", "-h", "127.0.0.1"])
+        );
+        // mysql con la contraseña pegada aunque empiece por cifra.
+        assert_eq!(
+            redact_args(&v(&["mysql", "-p9Secret", "-p70000", "-p3306"])),
+            v(&["mysql", "-p***", "-p***", "-p3306"])
+        );
+        // curl -u.
+        assert_eq!(
+            redact_args(&v(&["curl", "-u", "admin:pa:ss", "https://x"])),
+            v(&["curl", "-u", "admin:***", "https://x"])
+        );
+        assert_eq!(
+            redact_args(&v(&["curl", "--user=admin:pw", "-uadmin:pw", "-uroot"])),
+            v(&["curl", "--user=admin:***", "-uadmin:***", "-uroot"])
+        );
+        assert_eq!(
+            redact_args(&v(&["mysql", "-u", "root"])),
+            v(&["mysql", "-u", "root"])
+        );
+        // curl -H.
+        assert_eq!(
+            redact_args(&v(&[
+                "curl",
+                "-H",
+                "Authorization: Bearer eyJabc",
+                "-H",
+                "Accept: application/json",
+                "--header",
+                "X-Api-Key: k",
+                "-HCookie: sid=1",
+                "--header=Authorization: Basic Zm9v",
+            ])),
+            v(&[
+                "curl",
+                "-H",
+                "Authorization: ***",
+                "-H",
+                "Accept: application/json",
+                "--header",
+                "X-Api-Key: ***",
+                "-HCookie: ***",
+                "--header=Authorization: ***",
+            ])
+        );
+        // Clave=valor genéricos.
+        assert_eq!(
+            redact_args(&v(&[
+                "java",
+                "-Dspring.datasource.password=x",
+                "api_token=y",
+                "--oauth2-bearer",
+                "z",
+                "-Dserver.port=8080",
+            ])),
+            v(&[
+                "java",
+                "-Dspring.datasource.password=***",
+                "api_token=***",
+                "--oauth2-bearer",
+                "***",
+                "-Dserver.port=8080",
+            ])
+        );
+        // Lo que no es secreto sigue igual.
+        assert_eq!(
+            redact_args(&v(&[
+                "mkdir",
+                "-p",
+                "/var/www",
+                "nginx",
+                "-p",
+                "/usr/share/nginx",
+                "ls",
+                "-a",
+                "-l"
+            ])),
+            v(&[
+                "mkdir",
+                "-p",
+                "/var/www",
+                "nginx",
+                "-p",
+                "/usr/share/nginx",
+                "ls",
+                "-a",
+                "-l"
             ])
         );
     }
