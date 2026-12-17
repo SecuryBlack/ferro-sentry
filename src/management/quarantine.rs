@@ -10,7 +10,13 @@
 //!
 //! Con ufw (lo preferido, como el resto de comandos de firewall) se copian
 //! sus ficheros, se hace `ufw --force reset` con las reglas de cuarentena y
-//! al desactivar se devuelven los ficheros tal cual. Sin ufw se usa una tabla
+//! al desactivar se devuelven los ficheros tal cual. Mientras ufw se
+//! reinicia, una barrera temporal con las mismas reglas evita que el
+//! servidor quede abierto (ver [`apply_ufw`]).
+//!
+//! Activar y desactivar van de uno en uno (un mutex del proceso) y la
+//! activación se reserva con un fichero creado con `create_new`: una segunda
+//! activación no puede pisar la copia del firewall original. Sin ufw se usa una tabla
 //! propia de nftables (`inet sb_quarantine`) o una cadena de iptables
 //! (`SB_QUARANTINE`) que se añaden y se quitan sin tocar las reglas que
 //! hubiera; estas no sobreviven a un reinicio (salida de emergencia).
@@ -22,9 +28,20 @@ use sb_agent_core::command_intake::CommandOutcome;
 use serde::{Deserialize, Serialize};
 
 const STATE_FILE: &str = "/var/lib/ferro-sentry/quarantine/state.json";
+/// Se crea con `create_new` al empezar a activar: dos activaciones a la vez
+/// (o dos agentes) no pueden pasar las dos, y la segunda no pisa la copia
+/// del firewall original con las reglas de cuarentena.
+const CLAIM_FILE: &str = "/var/lib/ferro-sentry/quarantine/active.lock";
 const UFW_BACKUP_DIR: &str = "/var/lib/ferro-sentry/quarantine/ufw";
 const NFT_TABLE: &str = "sb_quarantine";
 const IPT_CHAIN: &str = "SB_QUARANTINE";
+/// Barrera temporal mientras ufw se reinicia (ver [`apply_ufw`]).
+const NFT_GUARD_TABLE: &str = "sb_quarantine_guard";
+const IPT_GUARD_CHAIN: &str = "SB_QUARANTINE_GUARD";
+const ALREADY_ACTIVE: &str = "La cuarentena ya está activa.";
+
+/// Activar y desactivar no se solapan nunca dentro del agente.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TAILSCALE_IF: &str = "tailscale0";
 const COMMENT: &str = "SecuryBlack cuarentena";
 
@@ -112,8 +129,18 @@ pub fn plan(p: &EnablePayload, tailscale: bool, ssh_port: u16) -> Result<Plan, S
 /// prioridad -10 va antes que la de ufw/iptables-nft, y un `drop` aquí es
 /// definitivo aunque otra tabla acepte.
 pub fn nft_ruleset(plan: &Plan) -> String {
+    nft_rules(plan, NFT_TABLE, -10, true)
+}
+
+/// La barrera temporal: lo mismo que la cuarentena en la entrada (sin tocar
+/// el reenvío), en su propia tabla y antes que todo.
+pub fn nft_guard_ruleset(plan: &Plan) -> String {
+    nft_rules(plan, NFT_GUARD_TABLE, -20, false)
+}
+
+fn nft_rules(plan: &Plan, table: &str, prio: i32, forward: bool) -> String {
     let mut r = format!(
-        "table inet {NFT_TABLE} {{\n  chain input {{\n    type filter hook input priority -10; policy drop;\n    iif \"lo\" accept\n    ct state established,related accept\n    meta l4proto {{ icmp, ipv6-icmp }} accept\n"
+        "table inet {table} {{\n  chain input {{\n    type filter hook input priority {prio}; policy drop;\n    iif \"lo\" accept\n    ct state established,related accept\n    meta l4proto {{ icmp, ipv6-icmp }} accept\n"
     );
     if plan.tailscale {
         r.push_str(&format!("    iifname \"{TAILSCALE_IF}\" accept\n"));
@@ -145,6 +172,10 @@ pub fn nft_ruleset(plan: &Plan) -> String {
         r.push_str(&format!("    udp dport {{ {ports} }} accept\n"));
     }
     r.push_str("  }\n");
+    if !forward {
+        r.push_str("}\n");
+        return r;
+    }
     // Docker publica puertos por FORWARD (DNAT), no por INPUT: también se
     // cierran salvo `keep_ports`. El tráfico saliente de los contenedores
     // no lleva DNAT y no se toca.
@@ -173,12 +204,16 @@ fn join(v: &[&String]) -> String {
 
 /// Órdenes de iptables (o ip6tables con `v6`) para montar la cadena propia.
 pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
+    ipt_chain_commands(plan, v6, IPT_CHAIN)
+}
+
+fn ipt_chain_commands(plan: &Plan, v6: bool, chain: &str) -> Vec<Vec<String>> {
     let mut cmds: Vec<Vec<&str>> = vec![
-        vec!["-N", IPT_CHAIN],
-        vec!["-A", IPT_CHAIN, "-i", "lo", "-j", "ACCEPT"],
+        vec!["-N", chain],
+        vec!["-A", chain, "-i", "lo", "-j", "ACCEPT"],
         vec![
             "-A",
-            IPT_CHAIN,
+            chain,
             "-m",
             "conntrack",
             "--ctstate",
@@ -188,7 +223,7 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
         ],
         vec![
             "-A",
-            IPT_CHAIN,
+            chain,
             "-p",
             if v6 { "ipv6-icmp" } else { "icmp" },
             "-j",
@@ -196,7 +231,7 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
         ],
     ];
     if plan.tailscale {
-        cmds.push(vec!["-A", IPT_CHAIN, "-i", TAILSCALE_IF, "-j", "ACCEPT"]);
+        cmds.push(vec!["-A", chain, "-i", TAILSCALE_IF, "-j", "ACCEPT"]);
     }
     let mut out: Vec<Vec<String>> = cmds
         .into_iter()
@@ -206,7 +241,7 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
     for c in plan.allow_ssh_raw.iter().filter(|c| c.contains(':') == v6) {
         out.push(
             [
-                "-A", IPT_CHAIN, "-s", c, "-p", "tcp", "--dport", &ssh, "-j", "ACCEPT",
+                "-A", chain, "-s", c, "-p", "tcp", "--dport", &ssh, "-j", "ACCEPT",
             ]
             .map(String::from)
             .to_vec(),
@@ -217,7 +252,7 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
             out.push(
                 [
                     "-A",
-                    IPT_CHAIN,
+                    chain,
                     "-p",
                     proto,
                     "--dport",
@@ -230,12 +265,8 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
             );
         }
     }
-    out.push(["-A", IPT_CHAIN, "-j", "DROP"].map(String::from).to_vec());
-    out.push(
-        ["-I", "INPUT", "1", "-j", IPT_CHAIN]
-            .map(String::from)
-            .to_vec(),
-    );
+    out.push(["-A", chain, "-j", "DROP"].map(String::from).to_vec());
+    out.push(["-I", "INPUT", "1", "-j", chain].map(String::from).to_vec());
     out
 }
 
@@ -284,6 +315,7 @@ pub fn ufw_commands(plan: &Plan) -> Vec<Vec<String>> {
 pub async fn handle_enable(payload: serde_json::Value) -> CommandOutcome {
     #[cfg(target_os = "linux")]
     {
+        let _serial = LOCK.lock().await;
         tokio::task::spawn_blocking(move || enable_linux(payload))
             .await
             .unwrap_or_else(|e| CommandOutcome::failed(format!("task panicked: {e}")))
@@ -298,6 +330,7 @@ pub async fn handle_enable(payload: serde_json::Value) -> CommandOutcome {
 pub async fn handle_disable() -> CommandOutcome {
     #[cfg(target_os = "linux")]
     {
+        let _serial = LOCK.lock().await;
         tokio::task::spawn_blocking(disable_linux)
             .await
             .unwrap_or_else(|e| CommandOutcome::failed(format!("task panicked: {e}")))
@@ -317,14 +350,60 @@ fn tailscale_up() -> bool {
             .unwrap_or(false)
 }
 
+/// Interfaces con una dirección IPv6 alcanzable desde fuera (ámbito global,
+/// lo que incluye ULA), sin contar loopback ni Tailscale. `content` es
+/// `/proc/net/if_inet6`.
+pub fn global_ipv6_ifaces(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = content
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // dirección, índice, prefijo, ámbito, flags, interfaz.
+            (f.len() >= 6 && f[3] == "00" && f[5] != "lo" && f[5] != TAILSCALE_IF)
+                .then(|| f[5].to_string())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Reserva la cuarentena: falla con `AlreadyExists` si otra activación la
+/// tiene.
+#[cfg(target_os = "linux")]
+fn claim() -> std::io::Result<()> {
+    claim_at(std::path::Path::new(CLAIM_FILE))
+}
+
+#[cfg(target_os = "linux")]
+fn claim_at(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        super::sys::ensure_private_dir(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let _ = writeln!(f, "{} {}", std::process::id(), super::sys::now_iso());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn release() {
+    let _ = std::fs::remove_file(STATE_FILE);
+    let _ = std::fs::remove_file(CLAIM_FILE);
+}
+
 #[cfg(target_os = "linux")]
 fn enable_linux(payload: serde_json::Value) -> CommandOutcome {
     use super::sys::which;
 
     if std::path::Path::new(STATE_FILE).exists() {
-        return CommandOutcome::failed(
-            "La cuarentena ya está activa: desactívala antes de volver a activarla.".to_string(),
-        );
+        return CommandOutcome::failed(ALREADY_ACTIVE.to_string());
     }
     let req: EnablePayload = match serde_json::from_value(payload) {
         Ok(p) => p,
@@ -349,6 +428,34 @@ fn enable_linux(payload: serde_json::Value) -> CommandOutcome {
         );
     };
 
+    let mut warnings = Vec::new();
+    let ip6tables = method == Method::Iptables && which("ip6tables");
+    if method == Method::Iptables && !ip6tables {
+        // Sin ip6tables la cuarentena solo cubriría IPv4.
+        let v6 =
+            global_ipv6_ifaces(&std::fs::read_to_string("/proc/net/if_inet6").unwrap_or_default());
+        if !v6.is_empty() {
+            return CommandOutcome::failed(format!(
+                "Este servidor tiene IPv6 ({}) y no hay ip6tables: no se puede aislar por IPv6. Instala ip6tables o nftables.",
+                v6.join(", ")
+            ));
+        }
+        warnings.push(
+            "No hay ip6tables: IPv6 no queda filtrado, aunque ahora el servidor no tiene direcciones IPv6 públicas."
+                .to_string(),
+        );
+    }
+
+    match claim() {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return CommandOutcome::failed(ALREADY_ACTIVE.to_string());
+        }
+        Err(e) => {
+            return CommandOutcome::failed(format!("No se ha podido preparar la cuarentena: {e}"));
+        }
+    }
+
     let mut state = State {
         method,
         enabled_at: super::sys::now_iso(),
@@ -357,7 +464,7 @@ fn enable_linux(payload: serde_json::Value) -> CommandOutcome {
         keep_ports: plan.keep_ports.clone(),
         tailscale,
         ufw_was_active: false,
-        ip6tables: false,
+        ip6tables,
     };
 
     // El estado se guarda antes de tocar nada: si el agente muere a medias,
@@ -366,28 +473,25 @@ fn enable_linux(payload: serde_json::Value) -> CommandOutcome {
         Method::Ufw => {
             state.ufw_was_active = ufw_active();
             if let Err(e) = backup_ufw() {
+                release();
                 return CommandOutcome::failed(format!(
                     "No se ha podido guardar el firewall actual: {e}"
                 ));
             }
-            save_state(&state).and_then(|_| apply_ufw(&plan))
+            save_state(&state).and_then(|_| apply_ufw(&plan, &mut warnings))
         }
         Method::Nftables => save_state(&state).and_then(|_| apply_nft(&plan)),
-        Method::Iptables => {
-            state.ip6tables = which("ip6tables");
-            save_state(&state).and_then(|_| apply_ipt(&plan, state.ip6tables))
-        }
+        Method::Iptables => save_state(&state).and_then(|_| apply_ipt(&plan, state.ip6tables)),
     };
     if let Err(e) = applied {
         tracing::error!(error = %e, "quarantine_enable falló, deshaciendo");
         let undo = undo(&state);
-        let _ = std::fs::remove_file(STATE_FILE);
+        release();
         return CommandOutcome::failed(match undo {
             Ok(()) => format!("No se ha podido aislar el servidor y se ha dejado como estaba: {e}"),
             Err(u) => format!("No se ha podido aislar el servidor ({e}) ni dejarlo como estaba ({u}). Revisa el firewall."),
         });
     }
-    let mut warnings = Vec::new();
     let uncovered = uncovered_ssh_clients(&plan);
     if !uncovered.is_empty() {
         warnings.push(format!(
@@ -425,11 +529,16 @@ fn disable_linux() -> CommandOutcome {
         .and_then(|c| serde_json::from_str(&c).ok())
     {
         Some(s) => s,
-        None => return CommandOutcome::failed("La cuarentena no está activa.".to_string()),
+        None => {
+            // Una reserva sin estado es de una activación que murió antes de
+            // tocar el firewall: se libera.
+            release();
+            return CommandOutcome::failed("La cuarentena no está activa.".to_string());
+        }
     };
     match undo(&state) {
         Ok(()) => {
-            let _ = std::fs::remove_file(STATE_FILE);
+            release();
             tracing::warn!(method = ?state.method, "Cuarentena desactivada");
             CommandOutcome::ok(
                 serde_json::json!({
@@ -496,7 +605,7 @@ fn ufw_files() -> Vec<(std::path::PathBuf, String)> {
 fn backup_ufw() -> Result<(), String> {
     let dir = std::path::Path::new(UFW_BACKUP_DIR);
     let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    super::sys::ensure_private_dir(dir).map_err(|e| e.to_string())?;
     let files = ufw_files();
     if files.is_empty() {
         return Err("no hay ficheros en /etc/ufw".to_string());
@@ -507,14 +616,101 @@ fn backup_ufw() -> Result<(), String> {
     Ok(())
 }
 
+/// `ufw --force reset` desactiva ufw: entre el reset y el `enable` el
+/// servidor quedaría abierto del todo unos segundos. Antes se pone una
+/// barrera con las mismas reglas que la cuarentena en una tabla propia de
+/// nftables (que ufw no toca, use iptables-nft o legacy) o, sin `nft`, en
+/// una cadena propia de iptables al principio de INPUT (ufw, con
+/// `MANAGE_BUILTINS=no`, que es lo normal, no vacía INPUT). Se quita cuando
+/// ufw ya está activo con las reglas de cuarentena; si algo falla, la quita
+/// `undo` después de devolver el firewall original.
 #[cfg(target_os = "linux")]
-fn apply_ufw(plan: &Plan) -> Result<(), String> {
+fn apply_ufw(plan: &Plan, warnings: &mut Vec<String>) -> Result<(), String> {
+    if let Err(e) = install_guard(plan) {
+        tracing::warn!(error = %e, "cuarentena: sin barrera temporal");
+        remove_guard();
+        warnings.push(
+            "No se ha podido poner la barrera temporal: el servidor ha estado abierto unos segundos mientras se reiniciaba ufw."
+                .to_string(),
+        );
+    }
     run_ok("ufw", &["--force", "reset"])?;
     for c in ufw_commands(plan) {
         let args: Vec<&str> = c.iter().map(String::as_str).collect();
         run_ok("ufw", &args)?;
     }
-    run_ok("ufw", &["--force", "enable"])
+    run_ok("ufw", &["--force", "enable"])?;
+    remove_guard();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn install_guard(plan: &Plan) -> Result<(), String> {
+    use super::sys::which;
+    remove_guard();
+    if which("nft") {
+        let rules = nft_guard_ruleset(plan);
+        match super::sys::run_with_stdin(
+            "nft",
+            &["-f", "-"],
+            Some(&rules),
+            std::time::Duration::from_secs(30),
+        ) {
+            Some(r) if r.success => return Ok(()),
+            Some(r) => {
+                tracing::warn!(error = %r.stderr.trim(), "cuarentena: nft no pone la barrera")
+            }
+            None => tracing::warn!("cuarentena: nft no responde"),
+        }
+    }
+    if !which("iptables") {
+        return Err("no hay nft ni iptables".to_string());
+    }
+    let mut fams = vec![("iptables", false)];
+    if which("ip6tables") {
+        fams.push(("ip6tables", true));
+    }
+    for (bin, v6) in fams {
+        for c in ipt_chain_commands(plan, v6, IPT_GUARD_CHAIN) {
+            let args: Vec<&str> = c.iter().map(String::as_str).collect();
+            run_ok(bin, &args)?;
+        }
+    }
+    Ok(())
+}
+
+/// Quita la barrera temporal si está. Idempotente.
+#[cfg(target_os = "linux")]
+fn remove_guard() {
+    use super::sys::which;
+    if which("nft")
+        && super::sys::run(
+            "nft",
+            &["list", "table", "inet", NFT_GUARD_TABLE],
+            std::time::Duration::from_secs(10),
+        )
+        .is_some_and(|r| r.success)
+    {
+        if let Err(e) = run_ok("nft", &["delete", "table", "inet", NFT_GUARD_TABLE]) {
+            tracing::warn!(error = %e, "cuarentena: no se pudo quitar la barrera");
+        }
+    }
+    for bin in ["iptables", "ip6tables"] {
+        if !which(bin) {
+            continue;
+        }
+        while run_ok(bin, &["-D", "INPUT", "-j", IPT_GUARD_CHAIN]).is_ok() {}
+        let _ = super::sys::run(
+            bin,
+            &["-F", IPT_GUARD_CHAIN],
+            std::time::Duration::from_secs(10),
+        );
+        let _ = super::sys::run(
+            bin,
+            &["-X", IPT_GUARD_CHAIN],
+            std::time::Duration::from_secs(10),
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -553,28 +749,11 @@ fn apply_ipt(plan: &Plan, v6: bool) -> Result<(), String> {
 fn undo(state: &State) -> Result<(), String> {
     match state.method {
         Method::Ufw => {
-            let dir = std::path::Path::new(UFW_BACKUP_DIR);
-            let backup: Vec<_> = std::fs::read_dir(dir)
-                .map_err(|e| format!("no está la copia del firewall: {e}"))?
-                .flatten()
-                .collect();
-            if backup.is_empty() {
-                return Err("la copia del firewall está vacía".to_string());
-            }
-            run_ok("ufw", &["--force", "disable"])?;
-            for e in backup {
-                let name = e.file_name().to_string_lossy().to_string();
-                let dst = if name == "default_ufw" {
-                    std::path::PathBuf::from("/etc/default/ufw")
-                } else {
-                    std::path::Path::new("/etc/ufw").join(&name)
-                };
-                std::fs::copy(e.path(), &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-            }
-            if state.ufw_was_active {
-                run_ok("ufw", &["--force", "enable"])?;
-            }
-            Ok(())
+            // La barrera temporal (si quedó de una activación a medias) sale
+            // siempre, se haya podido devolver ufw o no.
+            let r = undo_ufw(state);
+            remove_guard();
+            r
         }
         Method::Nftables => {
             let exists = super::sys::run(
@@ -602,6 +781,32 @@ fn undo(state: &State) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn undo_ufw(state: &State) -> Result<(), String> {
+    let dir = std::path::Path::new(UFW_BACKUP_DIR);
+    let backup: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("no está la copia del firewall: {e}"))?
+        .flatten()
+        .collect();
+    if backup.is_empty() {
+        return Err("la copia del firewall está vacía".to_string());
+    }
+    run_ok("ufw", &["--force", "disable"])?;
+    for e in backup {
+        let name = e.file_name().to_string_lossy().to_string();
+        let dst = if name == "default_ufw" {
+            std::path::PathBuf::from("/etc/default/ufw")
+        } else {
+            std::path::Path::new("/etc/ufw").join(&name)
+        };
+        std::fs::copy(e.path(), &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    if state.ufw_was_active {
+        run_ok("ufw", &["--force", "enable"])?;
+    }
+    Ok(())
 }
 
 /// IPs con sesión SSH abierta que no podrían volver a entrar.
@@ -713,6 +918,117 @@ mod tests {
         assert_eq!(u[0], vec!["default", "deny", "incoming"]);
         assert!(u.iter().any(|c| c[..3] == ["allow", "from", "203.0.113.7"]));
         assert!(u.iter().any(|c| c[..2] == ["allow", "443"]));
+    }
+
+    #[test]
+    fn barrera_temporal() {
+        let p = plan(&payload(&["203.0.113.7"], &[443]), true, 22).unwrap();
+        let g = nft_guard_ruleset(&p);
+        assert!(g.starts_with("table inet sb_quarantine_guard {"));
+        assert!(g.contains("priority -20; policy drop;"));
+        assert!(g.contains("iifname \"tailscale0\" accept"));
+        assert!(g.contains("ip saddr { 203.0.113.7 } tcp dport 22 accept"));
+        assert!(g.contains("tcp dport { 443 } accept"));
+        // Solo la entrada: el reenvío (Docker) no se toca.
+        assert!(!g.contains("forward"));
+        assert_eq!(g.matches('{').count(), g.matches('}').count());
+        let q = nft_ruleset(&p);
+        assert!(q.contains("chain forward"));
+        assert_eq!(q.matches('{').count(), q.matches('}').count());
+        let i = ipt_chain_commands(&p, false, IPT_GUARD_CHAIN);
+        assert_eq!(i[0], vec!["-N", IPT_GUARD_CHAIN]);
+        assert_eq!(
+            i.last().unwrap(),
+            &vec!["-I", "INPUT", "1", "-j", IPT_GUARD_CHAIN]
+        );
+        assert!(!i.iter().flatten().any(|a| a == IPT_CHAIN));
+    }
+
+    #[test]
+    fn ipv6_global() {
+        let c = "\
+00000000000000000000000000000001 01 80 10 80       lo
+fe800000000000000000000000000001 02 40 20 80     eth0
+fd7a115ca1e0000000000000000000aa 05 80 00 80 tailscale0
+";
+        assert!(global_ipv6_ifaces(c).is_empty());
+        let c = format!("{c}2a0100000000000000000000000000aa 02 40 00 00     eth0\n");
+        assert_eq!(global_ipv6_ifaces(&c), vec!["eth0"]);
+        assert!(global_ipv6_ifaces("").is_empty());
+    }
+
+    /// M3: la segunda reserva falla mientras la primera siga.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserva_atomica() {
+        let d = std::env::temp_dir().join(format!("fs-quar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let f = d.join("q").join("active.lock");
+        let hilos: Vec<_> = (0..8)
+            .map(|_| {
+                let f = f.clone();
+                std::thread::spawn(move || claim_at(&f).is_ok())
+            })
+            .collect();
+        let ganadas = hilos
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(ganadas, 1, "solo una activación puede reservar");
+        let e = claim_at(&f).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_file(&f).unwrap();
+        assert!(claim_at(&f).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// L1: la barrera de verdad, en un espacio de red aislado. Se lanza con
+    /// `unshare -rn <binario de tests> --ignored barrera_en_netns`; nunca
+    /// toca el firewall de la máquina.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn barrera_en_netns() {
+        let own_ns = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let init_ns = std::fs::read_link("/proc/1/ns/net").ok();
+        assert_ne!(Some(own_ns), init_ns, "solo dentro de unshare -rn");
+        let p = plan(&payload(&["203.0.113.7"], &[443]), true, 22).unwrap();
+        install_guard(&p).unwrap();
+        let listed = super::super::sys::run(
+            "nft",
+            &["list", "table", "inet", NFT_GUARD_TABLE],
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(listed.success, "{}", listed.stderr);
+        assert!(listed.stdout.contains("policy drop"));
+        // Lo que hace `ufw reset`/`disable` con iptables no la toca.
+        let _ = super::super::sys::run("iptables", &["-F"], std::time::Duration::from_secs(5));
+        let _ = super::super::sys::run(
+            "iptables",
+            &["-P", "INPUT", "ACCEPT"],
+            std::time::Duration::from_secs(5),
+        );
+        assert!(
+            super::super::sys::run(
+                "nft",
+                &["list", "table", "inet", NFT_GUARD_TABLE],
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+            .success
+        );
+        remove_guard();
+        assert!(
+            !super::super::sys::run(
+                "nft",
+                &["list", "table", "inet", NFT_GUARD_TABLE],
+                std::time::Duration::from_secs(5),
+            )
+            .unwrap()
+            .success
+        );
     }
 
     #[test]
