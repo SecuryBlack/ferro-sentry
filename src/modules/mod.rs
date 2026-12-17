@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod auth_monitor;
+pub mod canary;
 pub mod ci_ranges;
 pub mod data_hygiene;
 pub mod db_exposure;
@@ -13,8 +14,8 @@ pub mod process_sentinel;
 pub mod procnet;
 pub mod secrets_auditor;
 pub mod ssh_auditor;
-pub mod ssl_auditor;
 pub mod sshkeys;
+pub mod ssl_auditor;
 pub mod vuln_scanner;
 
 /// Directorios personales de `/etc/passwd` que existen (root incluido),

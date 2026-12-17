@@ -186,12 +186,25 @@ pub fn register(
         super::quarantine::handle_enable(payload).await
     });
 
-    registry.register("quarantine_disable", move |_payload, _progress| async move {
-        super::quarantine::handle_disable().await
-    });
+    registry.register(
+        "quarantine_disable",
+        move |_payload, _progress| async move { super::quarantine::handle_disable().await },
+    );
 
     registry.register("forensic_snapshot", move |_payload, _progress| async move {
         super::forensic::handle().await
+    });
+
+    registry.register("canary_deploy", move |payload, _progress| async move {
+        super::canary::handle_deploy(payload).await
+    });
+
+    registry.register("canary_list", move |_payload, _progress| async move {
+        super::canary::handle_list().await
+    });
+
+    registry.register("canary_remove", move |payload, _progress| async move {
+        super::canary::handle_remove(payload).await
     });
 }
 

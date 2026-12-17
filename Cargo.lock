@@ -777,6 +777,7 @@ dependencies = [
  "chrono",
  "dirs",
  "hostname",
+ "libc",
  "prost",
  "protoc-bin-vendored",
  "reqwest 0.12.28",

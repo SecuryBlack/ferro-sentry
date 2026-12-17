@@ -9,7 +9,8 @@
 
 pub mod commands;
 
+pub mod canary;
 pub mod compromise;
-pub mod sys;
-pub mod quarantine;
 pub mod forensic;
+pub mod quarantine;
+pub mod sys;
