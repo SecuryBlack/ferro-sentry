@@ -6,7 +6,7 @@
 //! Los argumentos que parecen secretos (`--password=…`, `TOKEN=…`,
 //! `https://user:pass@…`) se tapan antes de salir del servidor.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use sb_agent_core::command_intake::CommandOutcome;
 use serde_json::{json, Value};
@@ -58,8 +58,18 @@ pub async fn handle() -> CommandOutcome {
 
 /// Palabras que, en el nombre de una opción o variable, delatan un secreto.
 const SECRET_WORDS: &[&str] = &[
-    "pass", "pwd", "secret", "token", "apikey", "api_key", "api-key", "auth", "credential",
-    "private", "access_key", "access-key",
+    "pass",
+    "pwd",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "api-key",
+    "auth",
+    "credential",
+    "private",
+    "access_key",
+    "access-key",
 ];
 
 fn secret_name(name: &str) -> bool {
@@ -86,7 +96,11 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
             }
         } else if a.starts_with('-') && secret_name(a.trim_start_matches('-')) {
             hide_next = true;
-        } else if a.len() > 2 && a.starts_with("-p") && !a.starts_with("--") && a.chars().nth(2).is_some_and(|c| !c.is_ascii_digit()) {
+        } else if a.len() > 2
+            && a.starts_with("-p")
+            && !a.starts_with("--")
+            && a.chars().nth(2).is_some_and(|c| !c.is_ascii_digit())
+        {
             // `mysql -pSECRETO`; `-p5432` (un puerto) se deja.
             a = "-p***".to_string();
         }
@@ -126,7 +140,11 @@ pub fn fit(mut snap: Value, max: usize) -> Value {
         };
         let biggest = obj
             .iter()
-            .filter_map(|(k, v)| v.as_array().filter(|a| a.len() > 1).map(|_| (k.clone(), v.to_string().len())))
+            .filter_map(|(k, v)| {
+                v.as_array()
+                    .filter(|a| a.len() > 1)
+                    .map(|_| (k.clone(), v.to_string().len()))
+            })
             .max_by_key(|(_, l)| *l)
             .map(|(k, _)| k);
         let Some(key) = biggest else {
@@ -307,22 +325,42 @@ mod tests {
             v(&["cli", "--token", "***", "--verbose"])
         );
         assert_eq!(
-            redact_args(&v(&["env", "PGPASSWORD=x", "AWS_SECRET_ACCESS_KEY=y", "HOME=/root"])),
-            v(&["env", "PGPASSWORD=***", "AWS_SECRET_ACCESS_KEY=***", "HOME=/root"])
+            redact_args(&v(&[
+                "env",
+                "PGPASSWORD=x",
+                "AWS_SECRET_ACCESS_KEY=y",
+                "HOME=/root"
+            ])),
+            v(&[
+                "env",
+                "PGPASSWORD=***",
+                "AWS_SECRET_ACCESS_KEY=***",
+                "HOME=/root"
+            ])
         );
         assert_eq!(
             redact_args(&v(&["mysql", "-uroot", "-pS3cret", "-p5432"])),
             v(&["mysql", "-uroot", "-p***", "-p5432"])
         );
         assert_eq!(
-            redact_args(&v(&["psql", "postgres://app:s3cr3t@db:5432/x", "https://example.com/a@b"])),
-            v(&["psql", "postgres://app:***@db:5432/x", "https://example.com/a@b"])
+            redact_args(&v(&[
+                "psql",
+                "postgres://app:s3cr3t@db:5432/x",
+                "https://example.com/a@b"
+            ])),
+            v(&[
+                "psql",
+                "postgres://app:***@db:5432/x",
+                "https://example.com/a@b"
+            ])
         );
     }
 
     #[test]
     fn recorta_hasta_que_cabe() {
-        let big: Vec<Value> = (0..5000).map(|i| json!({ "pid": i, "cmdline": "x".repeat(200) })).collect();
+        let big: Vec<Value> = (0..5000)
+            .map(|i| json!({ "pid": i, "cmdline": "x".repeat(200) }))
+            .collect();
         let log: Vec<Value> = (0..500).map(|i| json!(format!("linea {i}"))).collect();
         let snap = json!({ "generated_at": "t", "processes": big, "auth_log": log });
         let out = fit(snap, 200_000);
@@ -330,8 +368,18 @@ mod tests {
         assert_eq!(out["truncated"], json!(["processes"]));
         // El log no se ha tocado; si se tocara, quedaría lo último.
         assert_eq!(out["auth_log"].as_array().unwrap().len(), 500);
-        let out = fit(json!({ "auth_log": (0..1000).map(|i| json!(format!("linea {i:04}"))).collect::<Vec<_>>() }), 2_000);
-        assert!(out["auth_log"].as_array().unwrap().last().unwrap().as_str().unwrap().ends_with("0999"));
+        let out = fit(
+            json!({ "auth_log": (0..1000).map(|i| json!(format!("linea {i:04}"))).collect::<Vec<_>>() }),
+            2_000,
+        );
+        assert!(out["auth_log"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .ends_with("0999"));
         // Lo que ya cabe no cambia.
         let small = json!({ "a": [1, 2, 3] });
         assert_eq!(fit(small.clone(), MAX_BYTES), small);

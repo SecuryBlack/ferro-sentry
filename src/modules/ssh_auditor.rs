@@ -51,9 +51,9 @@ pub async fn scan(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
     };
     let where_to_fix = |key: &str| -> String {
         match view.file(key) {
-            Some(f) if f != MAIN_CONFIG => format!(
-                "{f} (it is read before /etc/ssh/sshd_config, so the value there wins)"
-            ),
+            Some(f) if f != MAIN_CONFIG => {
+                format!("{f} (it is read before /etc/ssh/sshd_config, so the value there wins)")
+            }
             Some(f) => f.to_string(),
             None => MAIN_CONFIG.to_string(),
         }
@@ -523,9 +523,7 @@ fn shared_root_keys(per_user: &[(String, Vec<super::sshkeys::AuthorizedKey>)]) -
         }
         let others: Vec<String> = per_user
             .iter()
-            .filter(|(n, keys)| {
-                n != "root" && keys.iter().any(|k| k.fingerprint == rk.fingerprint)
-            })
+            .filter(|(n, keys)| n != "root" && keys.iter().any(|k| k.fingerprint == rk.fingerprint))
             .map(|(n, _)| n.clone())
             .collect();
         if !others.is_empty() {

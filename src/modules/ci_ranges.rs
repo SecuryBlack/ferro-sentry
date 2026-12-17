@@ -11,7 +11,7 @@
 //!   "providers": { "github_actions": ["4.148.0.0/16", "2a01:111::/32"] } }
 //! ```
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -49,7 +49,9 @@ impl Cidr {
         };
         match (self.net, ip) {
             (IpAddr::V4(n), IpAddr::V4(a)) => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(self.prefix)).unwrap_or(0);
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
                 u32::from(n) & mask == u32::from(a) & mask
             }
             (IpAddr::V6(n), IpAddr::V6(a)) => {
@@ -109,7 +111,10 @@ pub fn lookup(ip: &str) -> Option<String> {
             .and_then(|c| {
                 let r = parse(&c);
                 if r.is_none() {
-                    tracing::warn!("ci_ranges: {} no es válido, uso la lista compilada", OVERRIDE_PATH);
+                    tracing::warn!(
+                        "ci_ranges: {} no es válido, uso la lista compilada",
+                        OVERRIDE_PATH
+                    );
                 }
                 r
             });
@@ -132,8 +137,12 @@ mod tests {
         let c6 = Cidr::parse("2a01:111::/32").unwrap();
         assert!(c6.contains(&"2a01:111:f00::1".parse().unwrap()));
         assert!(!c6.contains(&"2a01:112::1".parse().unwrap()));
-        assert!(Cidr::parse("1.2.3.4").unwrap().contains(&"1.2.3.4".parse().unwrap()));
-        assert!(Cidr::parse("0.0.0.0/0").unwrap().contains(&"9.9.9.9".parse().unwrap()));
+        assert!(Cidr::parse("1.2.3.4")
+            .unwrap()
+            .contains(&"1.2.3.4".parse().unwrap()));
+        assert!(Cidr::parse("0.0.0.0/0")
+            .unwrap()
+            .contains(&"9.9.9.9".parse().unwrap()));
         assert!(Cidr::parse("1.2.3.4/33").is_none());
         assert!(Cidr::parse("nope").is_none());
     }

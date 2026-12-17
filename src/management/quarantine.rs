@@ -15,7 +15,7 @@
 //! (`SB_QUARANTINE`) que se añaden y se quitan sin tocar las reglas que
 //! hubiera; estas no sobreviven a un reinicio (salida de emergencia).
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use crate::modules::ci_ranges::Cidr;
 use sb_agent_core::command_intake::CommandOutcome;
@@ -118,10 +118,8 @@ pub fn nft_ruleset(plan: &Plan) -> String {
     if plan.tailscale {
         r.push_str(&format!("    iifname \"{TAILSCALE_IF}\" accept\n"));
     }
-    let (v4, v6): (Vec<&String>, Vec<&String>) = plan
-        .allow_ssh_raw
-        .iter()
-        .partition(|c| !c.contains(':'));
+    let (v4, v6): (Vec<&String>, Vec<&String>) =
+        plan.allow_ssh_raw.iter().partition(|c| !c.contains(':'));
     if !v4.is_empty() {
         r.push_str(&format!(
             "    ip saddr {{ {} }} tcp dport {} accept\n",
@@ -179,7 +177,13 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
         vec!["-N", IPT_CHAIN],
         vec!["-A", IPT_CHAIN, "-i", "lo", "-j", "ACCEPT"],
         vec![
-            "-A", IPT_CHAIN, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j",
+            "-A",
+            IPT_CHAIN,
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-j",
             "ACCEPT",
         ],
         vec![
@@ -201,22 +205,37 @@ pub fn ipt_commands(plan: &Plan, v6: bool) -> Vec<Vec<String>> {
     let ssh = plan.ssh_port.to_string();
     for c in plan.allow_ssh_raw.iter().filter(|c| c.contains(':') == v6) {
         out.push(
-            ["-A", IPT_CHAIN, "-s", c, "-p", "tcp", "--dport", &ssh, "-j", "ACCEPT"]
-                .map(String::from)
-                .to_vec(),
+            [
+                "-A", IPT_CHAIN, "-s", c, "-p", "tcp", "--dport", &ssh, "-j", "ACCEPT",
+            ]
+            .map(String::from)
+            .to_vec(),
         );
     }
     for p in &plan.keep_ports {
         for proto in ["tcp", "udp"] {
             out.push(
-                ["-A", IPT_CHAIN, "-p", proto, "--dport", &p.to_string(), "-j", "ACCEPT"]
-                    .map(String::from)
-                    .to_vec(),
+                [
+                    "-A",
+                    IPT_CHAIN,
+                    "-p",
+                    proto,
+                    "--dport",
+                    &p.to_string(),
+                    "-j",
+                    "ACCEPT",
+                ]
+                .map(String::from)
+                .to_vec(),
             );
         }
     }
     out.push(["-A", IPT_CHAIN, "-j", "DROP"].map(String::from).to_vec());
-    out.push(["-I", "INPUT", "1", "-j", IPT_CHAIN].map(String::from).to_vec());
+    out.push(
+        ["-I", "INPUT", "1", "-j", IPT_CHAIN]
+            .map(String::from)
+            .to_vec(),
+    );
     out
 }
 
@@ -376,8 +395,13 @@ fn enable_linux(payload: serde_json::Value) -> CommandOutcome {
             uncovered.join(", ")
         ));
     }
-    if matches!(method, Method::Ufw | Method::Iptables) && std::path::Path::new("/run/docker.sock").exists() {
-        warnings.push("Los puertos que publica Docker no pasan por este firewall y siguen abiertos.".to_string());
+    if matches!(method, Method::Ufw | Method::Iptables)
+        && std::path::Path::new("/run/docker.sock").exists()
+    {
+        warnings.push(
+            "Los puertos que publica Docker no pasan por este firewall y siguen abiertos."
+                .to_string(),
+        );
     }
     tracing::warn!(?method, tailscale, "Cuarentena activada");
     CommandOutcome::ok(
@@ -417,9 +441,7 @@ fn disable_linux() -> CommandOutcome {
                 .to_string(),
             )
         }
-        Err(e) => CommandOutcome::failed(format!(
-            "No se ha podido quitar la cuarentena: {e}"
-        )),
+        Err(e) => CommandOutcome::failed(format!("No se ha podido quitar la cuarentena: {e}")),
     }
 }
 
@@ -456,7 +478,9 @@ fn ufw_files() -> Vec<(std::path::PathBuf, String)> {
     if let Ok(entries) = std::fs::read_dir("/etc/ufw") {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            let keep = [".rules", ".conf", ".init"].iter().any(|x| name.ends_with(x));
+            let keep = [".rules", ".conf", ".init"]
+                .iter()
+                .any(|x| name.ends_with(x));
             if keep && e.path().is_file() {
                 out.push((e.path(), name));
             }
@@ -673,7 +697,10 @@ mod tests {
     fn ordenes_iptables_y_ufw() {
         let p = plan(&payload(&["203.0.113.7", "2001:db8::1"], &[443]), false, 22).unwrap();
         let v4 = ipt_commands(&p, false);
-        assert_eq!(v4.first().unwrap(), &vec!["-N".to_string(), IPT_CHAIN.to_string()]);
+        assert_eq!(
+            v4.first().unwrap(),
+            &vec!["-N".to_string(), IPT_CHAIN.to_string()]
+        );
         assert!(v4.iter().any(|c| c.contains(&"203.0.113.7".to_string())));
         assert!(!v4.iter().any(|c| c.contains(&"2001:db8::1".to_string())));
         // La DROP va al final de la cadena y el salto, lo último.

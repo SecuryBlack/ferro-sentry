@@ -2,6 +2,8 @@
 //! enseña `ssh-keygen -lf`) y comentario. Sin dependencias: el base64 es
 //! una docena de líneas.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,7 +2,7 @@
 //! docker, que es root con otro nombre). Lo comparten KEY-001, KEY-002 y
 //! `compromise_review`.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::collections::BTreeSet;
 
@@ -70,7 +70,12 @@ pub fn privileged_users_from(passwd: &str, group: &str, sudoers: &[String]) -> B
                 .map(str::to_string),
         );
         if let Ok(gid) = f[2].parse::<u32>() {
-            out.extend(users.iter().filter(|u| u.gid == gid).map(|u| u.name.clone()));
+            out.extend(
+                users
+                    .iter()
+                    .filter(|u| u.gid == gid)
+                    .map(|u| u.name.clone()),
+            );
         }
     }
     for content in sudoers {
@@ -126,7 +131,10 @@ pub fn privileged_users() -> BTreeSet<String> {
 /// Nombre de usuario de un UID (`None` si no está en `/etc/passwd`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn user_name(uid: u32) -> Option<String> {
-    read_passwd().into_iter().find(|u| u.uid == uid).map(|u| u.name)
+    read_passwd()
+        .into_iter()
+        .find(|u| u.uid == uid)
+        .map(|u| u.name)
 }
 
 #[cfg(test)]

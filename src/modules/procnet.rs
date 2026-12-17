@@ -1,6 +1,8 @@
 //! Sockets TCP de `/proc/net/tcp{,6}` y qué proceso tiene cada uno. Lo usan
 //! DB-001, `compromise_review` y `forensic_snapshot`.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

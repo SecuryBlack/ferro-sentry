@@ -4,6 +4,8 @@
 //! de hace un año es lo primero que se lleva quien entra. Solo se miran nombre,
 //! tamaño y fecha: **el contenido no se lee nunca**.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use crate::engine::{EventEngine, SecurityEvent};
 use anyhow::Result;
 
@@ -101,11 +103,7 @@ pub async fn scan(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
             return Ok(findings);
         }
         // Lo publicable primero, después lo más grande.
-        found.sort_by(|a, b| {
-            b.in_web_root
-                .cmp(&a.in_web_root)
-                .then(b.size.cmp(&a.size))
-        });
+        found.sort_by(|a, b| b.in_web_root.cmp(&a.in_web_root).then(b.size.cmp(&a.size)));
         let any_web = found.iter().any(|d| d.in_web_root);
         let total = found.len();
         let total_bytes: u64 = found.iter().map(|d| d.size).sum();

@@ -12,6 +12,8 @@
 //! Es lo que tumbó las bases de datos con 3.600 M de credenciales de
 //! noviembre de 2026: abiertas a internet y sin contraseña.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use crate::engine::{EventEngine, SecurityEvent};
 use anyhow::Result;
 
@@ -139,7 +141,11 @@ pub async fn scan(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
                             .build_event(
                                 "finding",
                                 "exposure",
-                                if exposed { Severity::Critical } else { Severity::High },
+                                if exposed {
+                                    Severity::Critical
+                                } else {
+                                    Severity::High
+                                },
                                 "db_exposure",
                                 details,
                                 Some(&rule),
@@ -424,8 +430,7 @@ pub fn mongo_list_databases(request_id: i32) -> Vec<u8> {
 
 /// `ok` de una respuesta `OP_MSG`: `Some(true)` si es 1.
 pub fn mongo_reply_ok(msg: &[u8]) -> Option<bool> {
-    if msg.len() < 21 || i32::from_le_bytes(msg[12..16].try_into().ok()?) != 2013 || msg[20] != 0
-    {
+    if msg.len() < 21 || i32::from_le_bytes(msg[12..16].try_into().ok()?) != 2013 || msg[20] != 0 {
         return None;
     }
     let doc = &msg[21..];
@@ -543,7 +548,10 @@ pub fn parse_mysql_handshake(p: &[u8]) -> Option<MysqlHandshake> {
             i += std::cmp::max(13, auth_len.saturating_sub(8));
         }
         if caps & CLIENT_PLUGIN_AUTH != 0 && i < p.len() {
-            let end = p[i..].iter().position(|&b| b == 0).map_or(p.len(), |e| i + e);
+            let end = p[i..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(p.len(), |e| i + e);
             plugin = Some(String::from_utf8_lossy(&p[i..end]).to_string());
         }
     }
@@ -622,10 +630,19 @@ mod tests {
     #[test]
     fn motor_por_proceso_o_puerto() {
         assert_eq!(detect_engine(6379, None), Some(Engine::Redis));
-        assert_eq!(detect_engine(6380, Some("redis-server")), Some(Engine::Redis));
-        assert_eq!(detect_engine(5433, Some("postgres")), Some(Engine::PostgreSql));
+        assert_eq!(
+            detect_engine(6380, Some("redis-server")),
+            Some(Engine::Redis)
+        );
+        assert_eq!(
+            detect_engine(5433, Some("postgres")),
+            Some(Engine::PostgreSql)
+        );
         assert_eq!(detect_engine(33060, Some("mysqld")), None);
-        assert_eq!(detect_engine(3306, Some("docker-proxy")), Some(Engine::MySql));
+        assert_eq!(
+            detect_engine(3306, Some("docker-proxy")),
+            Some(Engine::MySql)
+        );
         assert_eq!(detect_engine(8080, Some("nginx")), None);
     }
 
@@ -638,7 +655,10 @@ mod tests {
         );
         assert_eq!(classify_redis(b""), Probe::Unknown);
         assert_eq!(
-            field_after(b"$100\r\n# Server\r\nredis_version:7.2.4\r\n", "redis_version:"),
+            field_after(
+                b"$100\r\n# Server\r\nredis_version:7.2.4\r\n",
+                "redis_version:"
+            ),
             Some("7.2.4".into())
         );
         assert_eq!(
@@ -692,7 +712,10 @@ mod tests {
     #[test]
     fn mongodb() {
         let req = mongo_list_databases(1);
-        assert_eq!(i32::from_le_bytes(req[..4].try_into().unwrap()) as usize, req.len());
+        assert_eq!(
+            i32::from_le_bytes(req[..4].try_into().unwrap()) as usize,
+            req.len()
+        );
         assert_eq!(&req[12..16], &2013i32.to_le_bytes());
         assert_eq!(mongo_reply_ok(&mongo_reply(1.0)), Some(true));
         assert_eq!(mongo_reply_ok(&mongo_reply(0.0)), Some(false));
@@ -702,15 +725,24 @@ mod tests {
     #[test]
     fn postgresql() {
         let m = pg_startup();
-        assert_eq!(i32::from_be_bytes(m[..4].try_into().unwrap()) as usize, m.len());
+        assert_eq!(
+            i32::from_be_bytes(m[..4].try_into().unwrap()) as usize,
+            m.len()
+        );
         assert_eq!(&m[4..8], &196608i32.to_be_bytes());
         assert_eq!(
             classify_pg(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]),
             Probe::Open { version: None }
         );
         // SASL (scram-sha-256).
-        assert_eq!(classify_pg(&[b'R', 0, 0, 0, 23, 0, 0, 0, 10]), Probe::Protected);
-        assert_eq!(classify_pg(&[b'E', 0, 0, 0, 80, b'S', 0, 0, 0]), Probe::Protected);
+        assert_eq!(
+            classify_pg(&[b'R', 0, 0, 0, 23, 0, 0, 0, 10]),
+            Probe::Protected
+        );
+        assert_eq!(
+            classify_pg(&[b'E', 0, 0, 0, 80, b'S', 0, 0, 0]),
+            Probe::Protected
+        );
         assert_eq!(classify_pg(&[b'N', 0, 0, 0, 0, 0, 0, 0, 0]), Probe::Unknown);
     }
 

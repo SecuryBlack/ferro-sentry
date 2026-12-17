@@ -1,7 +1,7 @@
 //! Utilidades de sistema para los comandos del ángel de la guarda: ejecutar
 //! con tiempo máximo, leer el final de un log, hashear un fichero con tope.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom};
