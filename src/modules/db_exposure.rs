@@ -5,9 +5,18 @@
 //! **sin contraseña**, con el protocolo mínimo de cada uno en TCP crudo (sin
 //! dependencias): Redis (`PING`), Memcached (`stats`), MongoDB
 //! (`listDatabases` por `OP_MSG`), Elasticsearch (`GET /`), PostgreSQL
-//! (arranque como `postgres`, buscando `AuthenticationOk`) y MySQL/MariaDB
-//! (`root` con contraseña vacía). No se lee ni se envía ningún dato de las
+//! (arranque buscando `AuthenticationOk`) y MySQL/MariaDB (usuario
+//! inventado con contraseña vacía). No se lee ni se envía ningún dato de las
 //! bases; como mucho la versión.
+//!
+//! Los intentos fallidos no deben bloquear cuentas reales
+//! (`FAILED_LOGIN_ATTEMPTS` de MySQL) ni hacer saltar fail2ban: MySQL se
+//! prueba con un usuario que no existe (solo entra si hay usuarios anónimos
+//! sin contraseña o `skip-grant-tables`, y solo cuenta como abierto con el
+//! `OK` del servidor); PostgreSQL se prueba como `postgres` solo por
+//! loopback y, si la base solo escucha en otra dirección, con un usuario
+//! inventado (`trust` responde `AuthenticationOk` antes de mirar si el rol
+//! existe). Siempre se prefiere loopback cuando escucha en todas.
 //!
 //! Es lo que tumbó las bases de datos con 3.600 M de credenciales de
 //! noviembre de 2026: abiertas a internet y sin contraseña.
@@ -68,7 +77,7 @@ impl Engine {
             Engine::MongoDb => "Enable 'security.authorization: enabled' in mongod.conf, create an admin user, and keep 'net.bindIp: 127.0.0.1'.",
             Engine::Elasticsearch => "Enable 'xpack.security.enabled: true' (or the OpenSearch security plugin), set passwords, and bind 'network.host' to 127.0.0.1.",
             Engine::PostgreSql => "Replace 'trust' with 'scram-sha-256' in pg_hba.conf for TCP connections, set a password for postgres, and reload PostgreSQL.",
-            Engine::MySql => "Set a password for root (ALTER USER 'root'@'localhost' IDENTIFIED BY …) or switch it to auth_socket, and remove anonymous users (mysql_secure_installation).",
+            Engine::MySql => "Remove anonymous users (DROP USER ''@'localhost', ''@'%'; or run mysql_secure_installation), make sure 'skip-grant-tables' is not set, and give every account a password or auth_socket.",
         }
     }
 }
@@ -235,7 +244,7 @@ fn probe_all() -> Vec<ProbeResult> {
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
             probe_addr = addr;
-            probe = probe_engine(engine, stream).unwrap_or(Probe::Unknown);
+            probe = probe_engine_at(engine, stream, ip.is_loopback()).unwrap_or(Probe::Unknown);
             break;
         }
         tracing::debug!(engine = engine.name(), port, ?probe, "db_exposure: sondeo");
@@ -251,8 +260,29 @@ fn probe_all() -> Vec<ProbeResult> {
     out
 }
 
+/// Usuario que no existe para los sondeos de autenticación:
+/// `sb_` y 8 cifras hexadecimales al azar (cabe en los 16 caracteres de las
+/// versiones antiguas de MySQL).
+pub fn probe_user() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    format!("sb_{:08x}", h.finish() as u32)
+}
+
+#[cfg(test)]
+fn probe_engine(engine: Engine, s: TcpStream) -> std::io::Result<Probe> {
+    let loopback = s.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    probe_engine_at(engine, s, loopback)
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn probe_engine(engine: Engine, mut s: TcpStream) -> std::io::Result<Probe> {
+fn probe_engine_at(engine: Engine, mut s: TcpStream, loopback: bool) -> std::io::Result<Probe> {
     Ok(match engine {
         Engine::Redis => {
             s.write_all(b"PING\r\n")?;
@@ -299,7 +329,14 @@ fn probe_engine(engine: Engine, mut s: TcpStream) -> std::io::Result<Probe> {
             }
         }
         Engine::PostgreSql => {
-            s.write_all(&pg_startup())?;
+            // `postgres` solo por loopback (fail2ban suele ignorarlo); por
+            // otra dirección, un rol inventado.
+            let user = if loopback {
+                "postgres".to_string()
+            } else {
+                probe_user()
+            };
+            s.write_all(&pg_startup(&user))?;
             let mut buf = [0u8; 9];
             let r = s.read_exact(&mut buf).map(|_| classify_pg(&buf));
             // Terminate.
@@ -316,7 +353,12 @@ fn probe_engine(engine: Engine, mut s: TcpStream) -> std::io::Result<Probe> {
                     Probe::Unknown
                 });
             };
-            write_mysql_packet(&mut s, seq.wrapping_add(1), &mysql_login(&hs))?;
+            // Nunca `root`: un fallo cuenta para su bloqueo por intentos.
+            write_mysql_packet(
+                &mut s,
+                seq.wrapping_add(1),
+                &mysql_login(&hs, &probe_user()),
+            )?;
             let version = Some(hs.version.clone());
             // Hasta tres idas y vueltas: cambio de plugin y `fast auth`.
             for _ in 0..3 {
@@ -475,13 +517,13 @@ pub fn mongo_reply_ok(msg: &[u8]) -> Option<bool> {
     None
 }
 
-/// StartupMessage v3 como `postgres` a la base `postgres`, sin contraseña.
-pub fn pg_startup() -> Vec<u8> {
+/// StartupMessage v3 como `user` a la base `postgres`, sin contraseña.
+pub fn pg_startup(user: &str) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend(196608i32.to_be_bytes()); // 3.0
     for kv in [
         "user",
-        "postgres",
+        user,
         "database",
         "postgres",
         "application_name",
@@ -562,8 +604,8 @@ pub fn parse_mysql_handshake(p: &[u8]) -> Option<MysqlHandshake> {
     })
 }
 
-/// HandshakeResponse41 como `root` con la contraseña vacía.
-pub fn mysql_login(hs: &MysqlHandshake) -> Vec<u8> {
+/// HandshakeResponse41 como `user` con la contraseña vacía.
+pub fn mysql_login(hs: &MysqlHandshake, user: &str) -> Vec<u8> {
     let plugin_auth = hs.capabilities & CLIENT_PLUGIN_AUTH != 0 && hs.plugin.is_some();
     let mut caps = CLIENT_LONG_PASSWORD | CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION;
     if plugin_auth {
@@ -574,7 +616,8 @@ pub fn mysql_login(hs: &MysqlHandshake) -> Vec<u8> {
     p.extend(16_777_216u32.to_le_bytes());
     p.push(0x21); // utf8_general_ci
     p.extend([0u8; 23]);
-    p.extend(b"root\0");
+    p.extend(user.as_bytes());
+    p.push(0);
     p.push(0); // respuesta de autenticación vacía
     if plugin_auth {
         p.extend(hs.plugin.as_deref().unwrap_or_default().as_bytes());
@@ -724,12 +767,15 @@ mod tests {
 
     #[test]
     fn postgresql() {
-        let m = pg_startup();
+        let m = pg_startup("postgres");
         assert_eq!(
             i32::from_be_bytes(m[..4].try_into().unwrap()) as usize,
             m.len()
         );
         assert_eq!(&m[4..8], &196608i32.to_be_bytes());
+        assert!(m.windows(9).any(|w| w == b"postgres\0"));
+        let m = pg_startup("sb_0000abcd");
+        assert!(m.windows(12).any(|w| w == b"sb_0000abcd\0"));
         assert_eq!(
             classify_pg(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]),
             Probe::Open { version: None }
@@ -767,8 +813,13 @@ mod tests {
         let h = parse_mysql_handshake(&hs).unwrap();
         assert_eq!(h.version, "8.0.36");
         assert_eq!(h.plugin.as_deref(), Some("caching_sha2_password"));
-        let login = mysql_login(&h);
-        assert!(login.windows(5).any(|w| w == b"root\0"));
+        let user = probe_user();
+        assert!(user.starts_with("sb_") && user.len() == 11);
+        let login = mysql_login(&h, &user);
+        let mut z = user.clone().into_bytes();
+        z.push(0);
+        assert!(login.windows(z.len()).any(|w| w == z.as_slice()));
+        assert!(!login.windows(5).any(|w| w == b"root\0"));
         assert!(login.ends_with(b"caching_sha2_password\0"));
 
         assert_eq!(classify_mysql_reply(&[0x00, 0, 0]), MysqlStep::Ok);
