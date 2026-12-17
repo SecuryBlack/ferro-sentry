@@ -317,6 +317,24 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
                     }
                 }
 
+                // ─── Data Hygiene (volcados y copias olvidados) ───
+                tracing::info!("Ejecutando Data Hygiene…");
+                match modules::data_hygiene::scan(&engine).await {
+                    Ok(findings) => {
+                        tracing::info!(count = findings.len(), "Data Hygiene completado");
+                        for event in findings {
+                            if let Some(event) = engine.process(event).await {
+                                if let Err(e) = output.send(event).await {
+                                    tracing::error!(error = %e, "Error enviando evento de Data Hygiene");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "Data Hygiene falló");
+                    }
+                }
+
                 // ─── SSL/TLS Auditor ───
                 tracing::info!("Ejecutando SSL/TLS Auditor…");
                 match modules::ssl_auditor::scan(&engine).await {

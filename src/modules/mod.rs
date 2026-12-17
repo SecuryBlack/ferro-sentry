@@ -1,4 +1,5 @@
 pub mod auth_monitor;
+pub mod data_hygiene;
 pub mod db_exposure;
 pub mod fim;
 pub mod firewall_auditor;
