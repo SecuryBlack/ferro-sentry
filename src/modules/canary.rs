@@ -42,6 +42,14 @@ pub struct Canary {
     pub last_access_at: Option<String>,
     #[serde(default)]
     pub access_count: u64,
+    /// Dispositivo e inodo del fichero escrito: fanotify da el fichero
+    /// abierto, y si alguien lo renombra o le hace un enlace duro la ruta ya
+    /// no coincide. Las entradas de versiones anteriores no los tienen y se
+    /// rellenan al arrancar la vigilancia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -82,14 +90,9 @@ fn persist(list: &[Canary]) {
         files: list.to_vec(),
     })
     .unwrap_or_default();
-    let path = Path::new(STORE_PATH);
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| {
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path))
-        });
+    // 0600 en un directorio 0700: qué ficheros son señuelo no lo puede
+    // saber nadie más que root.
+    let result = crate::management::sys::write_atomic(Path::new(STORE_PATH), &data);
     if let Err(e) = result {
         tracing::warn!(error = %e, "canary: no se pudo guardar {}", STORE_PATH);
     }
@@ -99,8 +102,14 @@ pub fn list() -> Vec<Canary> {
     with_store(|l| l.clone())
 }
 
-fn is_watched(path: &str) -> bool {
-    with_store(|l| l.iter().any(|c| c.path == path))
+/// Ruta registrada del señuelo al que corresponde un acceso: por
+/// dispositivo e inodo si se saben, si no por la ruta.
+fn resolve(path: &str, id: Option<(u64, u64)>) -> Option<String> {
+    with_store(|l| {
+        id.and_then(|(dev, ino)| l.iter().find(|c| c.dev == Some(dev) && c.ino == Some(ino)))
+            .or_else(|| l.iter().find(|c| c.path == path))
+            .map(|c| c.path.clone())
+    })
 }
 
 /// Apunta un acceso y devuelve el total.
@@ -116,6 +125,28 @@ fn record_access(path: &str) -> u64 {
         persist(l);
         n
     })
+}
+
+/// Entradas guardadas por versiones sin dispositivo/inodo: se completan con
+/// lo que hay ahora en la ruta (si es un fichero normal).
+#[cfg(target_os = "linux")]
+fn fill_missing_ids() {
+    use std::os::unix::fs::MetadataExt;
+    with_store(|l| {
+        let mut changed = false;
+        for c in l.iter_mut().filter(|c| c.ino.is_none()) {
+            if let Ok(md) = std::fs::symlink_metadata(&c.path) {
+                if md.is_file() {
+                    c.dev = Some(md.dev());
+                    c.ino = Some(md.ino());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            persist(l);
+        }
+    });
 }
 
 /// Carpetas donde se aceptan señuelos: donde viven los datos y las apps.
@@ -217,11 +248,19 @@ pub struct Skipped {
 
 /// Escribe los señuelos (nunca encima de un fichero que exista) y los pone
 /// en vigilancia.
+///
+/// La carpeta puede ser de otro usuario (`/home/x`, `/var/www` de
+/// `www-data`), que podría cambiar un componente por un enlace simbólico o
+/// el fichero recién creado por un enlace a `/etc/shadow`. Por eso todo se
+/// hace sobre descriptores: la carpeta se abre componente a componente sin
+/// seguir enlaces, el fichero se crea con `openat(O_EXCL|O_NOFOLLOW)` y el
+/// dueño se cambia con `fchown` sobre el descriptor del fichero creado.
 #[cfg(target_os = "linux")]
 pub fn deploy(files: Vec<DeployFile>) -> DeployResult {
     use sha2::{Digest, Sha256};
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
 
     let mut res = DeployResult::default();
     for f in files {
@@ -245,18 +284,27 @@ pub fn deploy(files: Vec<DeployFile>) -> DeployResult {
                 .push(skip("ya hay 50 señuelos en este servidor"));
             continue;
         }
-        let Some(parent) = path.parent().filter(|d| d.is_dir()) else {
-            res.skipped.push(skip("la carpeta no existe"));
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            res.skipped.push(skip("la ruta no es un fichero"));
             continue;
         };
-        // create_new: si existe (o es un enlace), no se toca.
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path);
-        let mut file = match file {
+        let dir = match fsx::open_dir_nofollow(parent) {
+            Ok(d) => d,
+            Err(e) => {
+                res.skipped.push(skip(&fsx::dir_error(&e)));
+                continue;
+            }
+        };
+        let dir_st = match fsx::fstat(dir.as_raw_fd()) {
+            Ok(st) => st,
+            Err(e) => {
+                res.skipped
+                    .push(skip(&format!("no se ha podido leer la carpeta: {e}")));
+                continue;
+            }
+        };
+        // O_EXCL + O_NOFOLLOW: si existe (o es un enlace), no se toca.
+        let mut file = match fsx::create_excl(&dir, name, 0o644) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 res.skipped
@@ -269,17 +317,29 @@ pub fn deploy(files: Vec<DeployFile>) -> DeployResult {
                 continue;
             }
         };
-        if let Err(e) = file.write_all(f.content.as_bytes()) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
+        let st = match fsx::fstat(file.as_raw_fd()) {
+            Ok(st) => st,
+            Err(e) => {
+                res.skipped
+                    .push(skip(&format!("no se ha podido crear: {e}")));
+                continue;
+            }
+        };
+        // Del mismo dueño que la carpeta, para que parezca de la aplicación;
+        // sobre el descriptor, nunca sobre la ruta. 0644 explícito: la umask
+        // del servicio puede ser más estricta.
+        let written = file
+            .write_all(f.content.as_bytes())
+            .and_then(|_| file.set_permissions(std::fs::Permissions::from_mode(0o644)))
+            .and_then(|_| {
+                std::os::unix::fs::fchown(&file, Some(dir_st.st_uid), Some(dir_st.st_gid))
+            });
+        drop(file);
+        if let Err(e) = written {
+            fsx::unlink_if_same(&dir, name, &st);
             res.skipped
                 .push(skip(&format!("no se ha podido escribir: {e}")));
             continue;
-        }
-        drop(file);
-        // Del mismo dueño que la carpeta, para que parezca de la aplicación.
-        if let Ok(md) = parent.metadata() {
-            let _ = std::os::unix::fs::chown(&path, Some(md.uid()), Some(md.gid()));
         }
         let path_s = path.to_string_lossy().to_string();
         let sha = format!("{:x}", Sha256::digest(f.content.as_bytes()));
@@ -291,6 +351,8 @@ pub fn deploy(files: Vec<DeployFile>) -> DeployResult {
                 sha256: sha,
                 last_access_at: None,
                 access_count: 0,
+                dev: Some(st.st_dev),
+                ino: Some(st.st_ino),
             });
             persist(l);
         });
@@ -311,7 +373,9 @@ pub struct RemoveResult {
 }
 
 /// Deja de vigilar y borra. Solo toca rutas de la lista, y no borra un
-/// fichero cuyo contenido ya no es el que se escribió.
+/// fichero cuyo contenido (o inodo) ya no es el que se escribió. Igual que
+/// al desplegar, todo va por descriptores: se hashea el fichero abierto y se
+/// borra con `unlinkat` solo si el nombre sigue apuntando a ese inodo.
 #[cfg(target_os = "linux")]
 pub fn remove(paths: &[String]) -> RemoveResult {
     let mut res = RemoveResult::default();
@@ -330,22 +394,179 @@ pub fn remove(paths: &[String]) -> RemoveResult {
             res.not_found.push(p.clone());
             continue;
         };
-        let path = Path::new(&c.path);
-        let is_regular = path.symlink_metadata().is_ok_and(|m| m.is_file());
-        if !is_regular {
-            // Ya no está: nada que borrar.
-            res.removed.push(c.path.clone());
-            continue;
-        }
-        let same = crate::management::sys::sha256_file(path, MAX_CONTENT as u64)
-            .is_some_and(|h| h == c.sha256);
-        if same && std::fs::remove_file(path).is_ok() {
-            res.removed.push(c.path.clone());
-        } else {
-            res.kept_modified.push(c.path.clone());
+        match remove_one(c) {
+            RemoveOutcome::Removed | RemoveOutcome::Gone => res.removed.push(c.path.clone()),
+            RemoveOutcome::Kept => res.kept_modified.push(c.path.clone()),
         }
     }
     res
+}
+
+#[cfg(target_os = "linux")]
+enum RemoveOutcome {
+    Removed,
+    /// Ya no está (o ya no es un fichero normal): nada que borrar.
+    Gone,
+    Kept,
+}
+
+#[cfg(target_os = "linux")]
+fn remove_one(c: &Canary) -> RemoveOutcome {
+    use std::os::fd::AsRawFd;
+    let path = Path::new(&c.path);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return RemoveOutcome::Gone;
+    };
+    let dir = match fsx::open_dir_nofollow(parent) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RemoveOutcome::Gone,
+        // Un enlace simbólico en el camino: no se sigue ni se borra nada.
+        Err(_) => return RemoveOutcome::Kept,
+    };
+    match fsx::fstatat_nofollow(&dir, name) {
+        Err(_) => return RemoveOutcome::Gone,
+        Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFREG => return RemoveOutcome::Gone,
+        Ok(_) => {}
+    }
+    let Ok(file) = fsx::open_read(&dir, name) else {
+        return RemoveOutcome::Kept;
+    };
+    let Ok(st) = fsx::fstat(file.as_raw_fd()) else {
+        return RemoveOutcome::Kept;
+    };
+    let same_inode = match (c.dev, c.ino) {
+        (Some(dev), Some(ino)) => st.st_dev == dev && st.st_ino == ino,
+        _ => true,
+    };
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG || !same_inode {
+        return RemoveOutcome::Kept;
+    }
+    let same =
+        crate::management::sys::sha256_of(file, MAX_CONTENT as u64).is_some_and(|h| h == c.sha256);
+    if same && fsx::unlink_if_same(&dir, name, &st) {
+        RemoveOutcome::Removed
+    } else {
+        RemoveOutcome::Kept
+    }
+}
+
+/// Operaciones de fichero sobre descriptores, sin seguir enlaces.
+#[cfg(target_os = "linux")]
+mod fsx {
+    use std::ffi::{CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    fn last() -> io::Error {
+        io::Error::last_os_error()
+    }
+
+    fn cstr(n: &OsStr) -> io::Result<CString> {
+        CString::new(n.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    fn owned(fd: RawFd) -> io::Result<OwnedFd> {
+        if fd < 0 {
+            return Err(last());
+        }
+        // SAFETY: descriptor recién abierto y solo nuestro.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Abre una carpeta desde `/` componente a componente con `O_NOFOLLOW`:
+    /// si cualquier componente es un enlace simbólico, falla (ELOOP/ENOTDIR)
+    /// en vez de seguirlo. Sin carreras entre comprobar y abrir.
+    pub fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: cadena literal terminada en NUL.
+        let mut cur = owned(unsafe { libc::open(c"/".as_ptr(), flags) })?;
+        for comp in dir.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(n) => {
+                    let name = cstr(n)?;
+                    // SAFETY: `cur` es una carpeta abierta; `name` vive.
+                    cur = owned(unsafe { libc::openat(cur.as_raw_fd(), name.as_ptr(), flags) })?;
+                }
+                _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Frase para el usuario cuando no se puede abrir la carpeta.
+    pub fn dir_error(e: &io::Error) -> String {
+        match e.raw_os_error() {
+            Some(libc::ENOENT) => "la carpeta no existe".to_string(),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                "la carpeta pasa por un enlace simbólico".to_string()
+            }
+            _ => format!("no se ha podido abrir la carpeta: {e}"),
+        }
+    }
+
+    pub fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+        // SAFETY: `st` se rellena entero si el resultado es 0.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return Err(last());
+        }
+        Ok(st)
+    }
+
+    pub fn fstatat_nofollow(dir: &OwnedFd, name: &OsStr) -> io::Result<libc::stat> {
+        let name = cstr(name)?;
+        // SAFETY: igual que `fstat`; `name` vive durante la llamada.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if r < 0 {
+            return Err(last());
+        }
+        Ok(st)
+    }
+
+    /// Crea `name` dentro de `dir`; falla si ya existe (o es un enlace).
+    pub fn create_excl(dir: &OwnedFd, name: &OsStr, mode: u32) -> io::Result<std::fs::File> {
+        let name = cstr(name)?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dir` es una carpeta abierta; `name` vive.
+        let fd = owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) })?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// Abre para leer sin seguir enlaces ni bloquearse en un FIFO.
+    pub fn open_read(dir: &OwnedFd, name: &OsStr) -> io::Result<std::fs::File> {
+        let name = cstr(name)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: como arriba.
+        let fd = owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) })?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// Borra `name` solo si sigue siendo el inodo de `st`.
+    pub fn unlink_if_same(dir: &OwnedFd, name: &OsStr, st: &libc::stat) -> bool {
+        let Ok(now) = fstatat_nofollow(dir, name) else {
+            return false;
+        };
+        if now.st_dev != st.st_dev || now.st_ino != st.st_ino {
+            return false;
+        }
+        let Ok(name) = cstr(name) else {
+            return false;
+        };
+        // SAFETY: como arriba.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) == 0 }
+    }
 }
 
 /// Un acceso detectado por el hilo vigilante.
@@ -353,6 +574,8 @@ pub fn remove(paths: &[String]) -> RemoveResult {
 pub struct Access {
     pub path: String,
     pub pid: Option<i32>,
+    /// `(dev, ino)` del fichero abierto (fanotify).
+    pub id: Option<(u64, u64)>,
 }
 
 /// Arranca la vigilancia: un hilo con fanotify o inotify y una tarea que
@@ -376,9 +599,13 @@ pub fn spawn(
         let mut last_alert: std::collections::HashMap<String, std::time::Instant> =
             Default::default();
         while let Some(a) = rx.recv().await {
-            if !is_watched(&a.path) {
+            // Por inodo: un señuelo renombrado o con un enlace duro se abre
+            // con otra ruta, pero es el mismo fichero.
+            let Some(path) = resolve(&a.path, a.id) else {
                 continue;
-            }
+            };
+            let opened = a.path.clone();
+            let a = Access { path, ..a };
             let count = record_access(&a.path);
             let now = std::time::Instant::now();
             if last_alert
@@ -388,7 +615,7 @@ pub fn spawn(
                 continue;
             }
             last_alert.insert(a.path.clone(), now);
-            let event = build_event(&engine, &a, count).await;
+            let event = build_event(&engine, &a, &opened, count).await;
             tracing::warn!(path = %a.path, pid = ?a.pid, "Fichero señuelo abierto");
             if let Err(e) = output.send(event).await {
                 tracing::error!(error = %e, "Error enviando evento de canario");
@@ -401,6 +628,7 @@ pub fn spawn(
 async fn build_event(
     engine: &crate::engine::EventEngine,
     a: &Access,
+    opened: &str,
     count: u64,
 ) -> crate::engine::SecurityEvent {
     let pid = a.pid.or_else(|| find_opener(&a.path));
@@ -411,6 +639,7 @@ async fn build_event(
         "rule_id": "CAN-FILE",
         "title": "Decoy File Opened",
         "path": a.path,
+        "opened_path": (opened != a.path).then_some(opened),
         "pid": pid,
         "process": process,
         "exe": exe,
@@ -522,6 +751,7 @@ fn watch_thread(tx: tokio::sync::mpsc::UnboundedSender<Access>) {
         let v = VERSION.load(Ordering::SeqCst);
         if v != seen_version {
             seen_version = v;
+            fill_missing_ids();
             let paths: Vec<String> = list().into_iter().map(|c| c.path).collect();
             backend.rewatch(&paths);
         }
@@ -588,7 +818,9 @@ impl Backend {
                     let r = unsafe {
                         libc::fanotify_mark(
                             *fd,
-                            libc::FAN_MARK_ADD,
+                            // Si alguien cambió el señuelo por un enlace, no se
+                            // vigila (ni se avisa por) el fichero de destino.
+                            libc::FAN_MARK_ADD | libc::FAN_MARK_DONT_FOLLOW,
                             libc::FAN_OPEN,
                             libc::AT_FDCWD,
                             c.as_ptr(),
@@ -610,7 +842,13 @@ impl Backend {
                         continue;
                     };
                     // SAFETY: `c` vive durante la llamada.
-                    let wd = unsafe { libc::inotify_add_watch(*fd, c.as_ptr(), libc::IN_OPEN) };
+                    let wd = unsafe {
+                        libc::inotify_add_watch(
+                            *fd,
+                            c.as_ptr(),
+                            libc::IN_OPEN | libc::IN_DONT_FOLLOW,
+                        )
+                    };
                     if wd >= 0 {
                         wds.insert(wd, p.clone());
                     } else {
@@ -671,6 +909,7 @@ fn parse_fanotify(data: &[u8]) -> Vec<Access> {
             let path = std::fs::read_link(format!("/proc/self/fd/{}", m.fd))
                 .map(|p| p.to_string_lossy().to_string())
                 .ok();
+            let id = fsx::fstat(m.fd).ok().map(|st| (st.st_dev, st.st_ino));
             // SAFETY: el descriptor es nuestro y hay que cerrarlo.
             unsafe { libc::close(m.fd) };
             if let Some(path) = path {
@@ -678,6 +917,7 @@ fn parse_fanotify(data: &[u8]) -> Vec<Access> {
                     out.push(Access {
                         path,
                         pid: Some(m.pid),
+                        id,
                     });
                 }
             }
@@ -701,6 +941,7 @@ fn parse_inotify(data: &[u8], wds: &std::collections::HashMap<i32, String>) -> V
                 out.push(Access {
                     path: path.clone(),
                     pid: None,
+                    id: None,
                 });
             }
         }
@@ -786,6 +1027,111 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fs-canary-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deploy_one(path: &Path, content: &str) -> DeployResult {
+        deploy(vec![DeployFile {
+            path: path.to_string_lossy().to_string(),
+            content: content.to_string(),
+        }])
+    }
+
+    /// Despliegue y retirada normales; el inodo queda apuntado y un acceso
+    /// por otra ruta (enlace duro) se reconoce.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn despliega_y_retira() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tmpdir("ok");
+        let p = d.join("backup.sql");
+        let res = deploy_one(&p, "-- señuelo");
+        assert_eq!(res.deployed.len(), 1, "{:?}", res.skipped);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "-- señuelo");
+        let md = std::fs::metadata(&p).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o644);
+        let ps = p.to_string_lossy().to_string();
+        let c = list().into_iter().find(|c| c.path == ps).unwrap();
+        assert_eq!((c.dev, c.ino), (Some(md.dev()), Some(md.ino())));
+        // Un enlace duro con otro nombre es el mismo señuelo.
+        let hard = d.join("otro.sql");
+        std::fs::hard_link(&p, &hard).unwrap();
+        assert_eq!(
+            resolve(&hard.to_string_lossy(), Some((md.dev(), md.ino()))),
+            Some(ps.clone())
+        );
+        assert_eq!(
+            resolve("/tmp/nada.sql", Some((md.dev(), md.ino() + 1))),
+            None
+        );
+        let _ = std::fs::remove_file(&hard);
+        let r = remove(std::slice::from_ref(&ps));
+        assert_eq!(r.removed, vec![ps]);
+        assert!(!p.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// H2: ni una carpeta que pasa por un enlace simbólico ni un enlace en
+    /// el nombre del fichero se siguen.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_sigue_enlaces() {
+        let d = tmpdir("link");
+        let real = d.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, d.join("enlace")).unwrap();
+        let res = deploy_one(&d.join("enlace").join("backup.sql"), "x");
+        assert!(res.deployed.is_empty());
+        assert_eq!(
+            res.skipped[0].reason,
+            "la carpeta pasa por un enlace simbólico"
+        );
+        assert!(!real.join("backup.sql").exists());
+
+        let victim = d.join("victima.txt");
+        std::fs::write(&victim, "no tocar").unwrap();
+        std::os::unix::fs::symlink(&victim, real.join(".env")).unwrap();
+        let res = deploy_one(&real.join(".env"), "x");
+        assert!(res.deployed.is_empty());
+        assert_eq!(res.skipped[0].reason, "ya existe un fichero con ese nombre");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "no tocar");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Un señuelo cambiado por otro fichero (aunque tenga el mismo
+    /// contenido) o por un enlace no se borra.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_borra_lo_que_no_es_suyo() {
+        let d = tmpdir("swap");
+        let p = d.join("dump.sql");
+        let ps = p.to_string_lossy().to_string();
+        assert_eq!(deploy_one(&p, "abc").deployed.len(), 1);
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(&p, "abc").unwrap();
+        let r = remove(std::slice::from_ref(&ps));
+        assert_eq!(r.kept_modified, vec![ps.clone()]);
+        assert!(p.exists());
+
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(deploy_one(&p, "abc").deployed.len(), 1);
+        let victim = d.join("victima.txt");
+        std::fs::write(&victim, "abc").unwrap();
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&victim, &p).unwrap();
+        let r = remove(std::slice::from_ref(&ps));
+        assert_eq!(r.removed, vec![ps]);
+        assert!(victim.exists());
+        assert!(p.symlink_metadata().is_ok(), "el enlace no se toca");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn json_de_canary_list() {
         let c = Canary {
@@ -794,6 +1140,8 @@ mod tests {
             sha256: "x".into(),
             last_access_at: None,
             access_count: 0,
+            dev: Some(1),
+            ino: Some(2),
         };
         let j = list_json(&[c]);
         assert_eq!(j["files"][0]["path"], "/var/www/app/.env");
@@ -802,5 +1150,6 @@ mod tests {
         assert_eq!(j["files"][0]["access_count"], 0);
         // El hash no sale del servidor.
         assert!(j["files"][0].get("sha256").is_none());
+        assert!(j["files"][0].get("ino").is_none());
     }
 }
