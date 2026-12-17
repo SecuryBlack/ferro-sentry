@@ -189,6 +189,10 @@ pub fn register(
     registry.register("quarantine_disable", move |_payload, _progress| async move {
         super::quarantine::handle_disable().await
     });
+
+    registry.register("forensic_snapshot", move |_payload, _progress| async move {
+        super::forensic::handle().await
+    });
 }
 
 mod update_now {
