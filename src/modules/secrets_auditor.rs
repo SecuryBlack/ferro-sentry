@@ -201,6 +201,10 @@ fn walk_env_files(dir: &Path, depth: usize, budget: &mut usize, found: &mut Vec<
 
 #[cfg(target_os = "linux")]
 fn push(found: &mut Vec<SecretFile>, path: &Path, kind: &'static str) {
+    // Los señuelos de CAN-FILE son secretos falsos a propósito.
+    if super::canary::is_canary(path) {
+        return;
+    }
     let world_readable = std::fs::metadata(path)
         .map(|m| m.permissions().mode() & 0o004 != 0)
         .unwrap_or(false);
@@ -214,6 +218,10 @@ fn push(found: &mut Vec<SecretFile>, path: &Path, kind: &'static str) {
 /// Contenido de un fichero regular de menos de 1 MB; si no, `None`.
 #[cfg(target_os = "linux")]
 fn read_small(path: &Path) -> Option<String> {
+    // Leer un señuelo lo dispararía (con inotify no se sabe que fue el agente).
+    if super::canary::is_canary(path) {
+        return None;
+    }
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return None;

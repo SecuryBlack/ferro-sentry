@@ -118,8 +118,38 @@ fn record_access(path: &str) -> u64 {
     })
 }
 
-/// Ruta aceptable para un señuelo: absoluta, sin `..`, fuera de los
-/// sistemas de ficheros virtuales y de los ficheros del sistema.
+/// Carpetas donde se aceptan señuelos: donde viven los datos y las apps.
+const ALLOWED_ROOTS: &[&str] = &[
+    "/var/www",
+    "/srv",
+    "/home",
+    "/root",
+    "/opt",
+    "/var/backups",
+    "/tmp",
+];
+/// Extensiones de fichero que parecen datos o credenciales. Nada que se
+/// ejecute (`.php`, `.sh`, `.js`…): un señuelo en la raíz web no puede ser
+/// código.
+const ALLOWED_EXTENSIONS: &[&str] = &[
+    "env", "sql", "gz", "bak", "dump", "txt", "json", "yml", "yaml", "ini", "csv", "xml", "key",
+    "pem", "cfg", "old", "zip", "tar", "db", "sqlite",
+];
+/// Nombres sin extensión que guardan credenciales.
+const ALLOWED_NAMES: &[&str] = &[
+    "credentials",
+    ".git-credentials",
+    ".netrc",
+    ".pgpass",
+    ".my.cnf",
+    ".npmrc",
+    ".pypirc",
+];
+
+/// Ruta aceptable para un señuelo. Como `canary_deploy` escribe como root,
+/// se limita a ficheros de datos en carpetas de datos: nunca algo que el
+/// sistema o una shell lea y ejecute (cron, systemd, `authorized_keys`,
+/// `.bashrc`, `ld.so.preload`…).
 pub fn validate_path(path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
     if !p.is_absolute() {
@@ -133,27 +163,38 @@ pub fn validate_path(path: &str) -> Result<PathBuf, String> {
     if path.contains('\0') || path.ends_with('/') {
         return Err("la ruta no es un fichero".to_string());
     }
-    const FORBIDDEN: &[&str] = &[
-        "/proc",
-        "/sys",
-        "/dev",
-        "/run",
-        "/boot",
-        "/bin",
-        "/sbin",
-        "/lib",
-        "/lib64",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/lib",
-        "/etc/ssh",
-        "/etc/pam.d",
-        "/etc/sudoers.d",
-    ];
-    if FORBIDDEN.iter().any(|f| p.starts_with(f)) {
-        return Err("no se pueden poner señuelos en carpetas del sistema".to_string());
+    if !ALLOWED_ROOTS.iter().any(|r| p.starts_with(r)) || p.parent() == Some(Path::new("/")) {
+        return Err(
+            "solo se ponen señuelos en /var/www, /srv, /home, /root, /opt, /var/backups o /tmp"
+                .to_string(),
+        );
+    }
+    let dangerous_dir = p.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        matches!(
+            c.as_ref(),
+            ".ssh" | ".gnupg" | "systemd" | "autostart" | "cron.d" | ".config"
+        )
+    });
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let looks_like_data = lower.starts_with(".env")
+        || ALLOWED_NAMES.contains(&lower.as_str())
+        || (lower.contains('.') && !lower.starts_with('.') && ALLOWED_EXTENSIONS.contains(&ext));
+    if dangerous_dir || lower.starts_with("authorized_keys") || !looks_like_data {
+        return Err("ese tipo de fichero no puede ser un señuelo".to_string());
     }
     Ok(p.to_path_buf())
+}
+
+/// ¿Es un señuelo desplegado? Los auditores que leen ficheros lo saltan.
+pub fn is_canary(path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    with_store(|l| l.iter().any(|c| c.path == p))
 }
 
 #[derive(Debug, Deserialize)]
@@ -694,13 +735,25 @@ mod tests {
     #[test]
     fn rutas_validas() {
         assert!(validate_path("/var/www/app/.env").is_ok());
+        assert!(validate_path("/var/www/app/.env.production").is_ok());
         assert!(validate_path("/root/backup.sql").is_ok());
+        assert!(validate_path("/home/deploy/.aws/credentials").is_ok());
+        assert!(validate_path("/srv/app/config.json").is_ok());
         assert!(validate_path("relativo/.env").is_err());
         assert!(validate_path("/var/www/../../etc/shadow").is_err());
         assert!(validate_path("/proc/self/mem").is_err());
         assert!(validate_path("/usr/bin/ls").is_err());
-        assert!(validate_path("/etc/ssh/sshd_config.d/x.conf").is_err());
+        assert!(validate_path("/etc/cron.d/x.txt").is_err());
+        assert!(validate_path("/etc/ld.so.preload").is_err());
         assert!(validate_path("/var/www/app/").is_err());
+        // Nada que se ejecute o que lea una shell o sshd.
+        assert!(validate_path("/var/www/html/shell.php").is_err());
+        assert!(validate_path("/root/.ssh/authorized_keys").is_err());
+        assert!(validate_path("/root/.ssh/id_rsa.pem").is_err());
+        assert!(validate_path("/root/.bashrc").is_err());
+        assert!(validate_path("/home/a/.config/systemd/user/x.json").is_err());
+        assert!(validate_path("/opt/run.sh").is_err());
+        assert!(validate_path("/tmp/x").is_err());
     }
 
     /// Vigilancia de verdad sobre un fichero temporal: sin root sale por
