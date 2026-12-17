@@ -154,7 +154,15 @@ pub async fn scan_live(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
         // AUTH-001 no lo ven.
         let known_set = known.get_or_insert_with(Default::default);
         let mut new_logins = Vec::new();
+        let mut ci_logins = Vec::new();
         for login in content.lines().filter_map(parse_accepted) {
+            // KEY-002 mira todos los accesos, no solo los de IP nueva: el
+            // runner cambia de IP pero también repite.
+            if login.method == "publickey" {
+                if let Some(provider) = super::ci_ranges::lookup(&login.ip) {
+                    ci_logins.push((login.clone(), provider));
+                }
+            }
             if known_set.insert(login.key()) {
                 new_logins.push(login);
             }
@@ -208,6 +216,43 @@ pub async fn scan_live(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
                     )
                     .await,
             );
+        }
+
+        // ─── KEY-002: root (o alguien con poder de root) entra por clave
+        // desde un runner de CI. Una clave de root guardada como secreto de
+        // CI es justo lo que robaron Megalodon y los gusanos de workflows.
+        if !ci_logins.is_empty() {
+            let privileged = super::accounts::privileged_users();
+            if let Some((login, provider)) = ci_logins
+                .into_iter()
+                .find(|(l, _)| is_root_like(&l.user, &privileged))
+            {
+                let details = json!({
+                    "rule_id": "KEY-002",
+                    "title": "Root-Level SSH Login From A CI Runner",
+                    "user": login.user,
+                    "ip": login.ip,
+                    "provider": provider,
+                    "fingerprint": login.key_fingerprint,
+                    "summary": format!(
+                        "'{}' (root or able to become root) logged in with an SSH key from {}, a {} runner address. If that key is stored as a CI secret, anyone who compromises the pipeline owns this server.",
+                        login.user, login.ip, provider
+                    ),
+                    "remediation": "Deploy with a dedicated user without sudo or docker, restricted in authorized_keys (from=, command=, no-pty), or use short-lived certificates or OIDC. Remove the key from root."
+                });
+                findings.push(
+                    engine
+                        .build_event(
+                            "finding",
+                            "access",
+                            Severity::High,
+                            "auth_monitor",
+                            details,
+                            Some("root_login_from_ci"),
+                        )
+                        .await,
+                );
+            }
         }
 
         // AUTH-001: solo se acumula; lo emite `scan` cada hora.
@@ -264,7 +309,7 @@ fn save_known_logins(known: &std::collections::BTreeSet<String>) {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct AcceptedLogin {
     user: String,
     ip: String,
@@ -277,6 +322,12 @@ impl AcceptedLogin {
     fn key(&self) -> String {
         format!("{}@{}", self.user, self.ip)
     }
+}
+
+/// root o un usuario que puede serlo (sudo, wheel, admin, docker, sudoers).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_root_like(user: &str, privileged: &std::collections::BTreeSet<String>) -> bool {
+    user == "root" || privileged.contains(user)
 }
 
 /// Línea de sshd `Accepted <método> for <usuario> from <ip> port <n> ssh2[: <clave>]`.
@@ -334,5 +385,13 @@ mod tests {
             parse_accepted("sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2").is_none()
         );
         assert!(parse_accepted("sudo: Accepted something weird").is_none());
+    }
+
+    #[test]
+    fn root_o_privilegiado() {
+        let p: std::collections::BTreeSet<String> = ["deploy".to_string()].into();
+        assert!(is_root_like("root", &p));
+        assert!(is_root_like("deploy", &p));
+        assert!(!is_root_like("www-data", &p));
     }
 }

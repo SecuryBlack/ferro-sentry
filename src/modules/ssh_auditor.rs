@@ -199,6 +199,54 @@ pub async fn scan(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
         );
     }
 
+    // KEY-001: la misma clave entra como root y como otro usuario con poder
+    // de root. Si se filtra la del usuario, se filtra root.
+    #[cfg(target_os = "linux")]
+    {
+        let shared = tokio::task::spawn_blocking(find_shared_root_keys).await?;
+        if shared.is_empty() {
+            findings.push(
+                engine
+                    .build_resolved_event("ssh_auditor", "shared_root_key")
+                    .await,
+            );
+        } else {
+            let users: std::collections::BTreeSet<&str> = shared
+                .iter()
+                .flat_map(|k| k.users.iter().map(String::as_str))
+                .collect();
+            let keys: Vec<_> = shared
+                .iter()
+                .map(|k| json!({ "fingerprint": k.fingerprint, "key_type": k.key_type, "users": k.users }))
+                .collect();
+            let details = json!({
+                "rule_id": "KEY-001",
+                "title": "Root SSH Key Shared With Another Admin User",
+                "fingerprint": shared[0].fingerprint,
+                "users": users,
+                "keys": keys,
+                "summary": format!(
+                    "{} SSH key(s) in root's authorized_keys also log in as {}, who can become root too. One stolen key opens both doors and you cannot tell who did what.",
+                    shared.len(),
+                    users.iter().copied().collect::<Vec<_>>().join(", ")
+                ),
+                "remediation": "Give each person and each CI job its own key, keep root's authorized_keys for emergencies only (or empty, using sudo), and remove the shared key from one of the two files."
+            });
+            findings.push(
+                engine
+                    .build_event(
+                        "finding",
+                        "access",
+                        Severity::High,
+                        "ssh_auditor",
+                        details,
+                        Some("shared_root_key"),
+                    )
+                    .await,
+            );
+        }
+    }
+
     Ok(findings)
 }
 
@@ -431,6 +479,68 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     p[pi..].iter().all(|&c| c == '*')
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+struct SharedKey {
+    fingerprint: String,
+    key_type: String,
+    /// root y el resto de usuarios que entran con ella.
+    users: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn find_shared_root_keys() -> Vec<SharedKey> {
+    let privileged = super::accounts::privileged_users();
+    let mut per_user: Vec<(String, Vec<super::sshkeys::AuthorizedKey>)> = Vec::new();
+    for u in super::accounts::read_passwd() {
+        if u.name != "root" && !privileged.contains(&u.name) {
+            continue;
+        }
+        let mut keys = Vec::new();
+        for name in ["authorized_keys", "authorized_keys2"] {
+            let path = Path::new(&u.home).join(".ssh").join(name);
+            if let Ok(c) = fs::read_to_string(&path) {
+                keys.extend(super::sshkeys::parse_authorized_keys(&c));
+            }
+        }
+        if !keys.is_empty() && !per_user.iter().any(|(n, _)| n == &u.name) {
+            per_user.push((u.name, keys));
+        }
+    }
+    shared_root_keys(&per_user)
+}
+
+/// Claves de root que también están en otro usuario de la lista.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shared_root_keys(per_user: &[(String, Vec<super::sshkeys::AuthorizedKey>)]) -> Vec<SharedKey> {
+    let Some((_, root_keys)) = per_user.iter().find(|(n, _)| n == "root") else {
+        return Vec::new();
+    };
+    let mut out: Vec<SharedKey> = Vec::new();
+    for rk in root_keys {
+        if out.iter().any(|s| s.fingerprint == rk.fingerprint) {
+            continue;
+        }
+        let others: Vec<String> = per_user
+            .iter()
+            .filter(|(n, keys)| {
+                n != "root" && keys.iter().any(|k| k.fingerprint == rk.fingerprint)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        if !others.is_empty() {
+            let mut users = vec!["root".to_string()];
+            users.extend(others);
+            out.push(SharedKey {
+                fingerprint: rk.fingerprint.clone(),
+                key_type: rk.key_type.clone(),
+                users,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,5 +698,25 @@ mod tests {
         assert!(wildcard_match("?0-*.conf", "50-cloud-init.conf"));
         assert!(!wildcard_match("*.conf", "50-cloud-init.conf.bak"));
         assert!(wildcard_match("*", "x"));
+    }
+
+    #[test]
+    fn clave_de_root_compartida() {
+        use crate::modules::sshkeys::AuthorizedKey;
+        let k = |fp: &str| AuthorizedKey {
+            key_type: "ssh-ed25519".into(),
+            fingerprint: fp.into(),
+            comment: String::new(),
+        };
+        let per_user = vec![
+            ("root".to_string(), vec![k("A"), k("B")]),
+            ("deploy".to_string(), vec![k("A")]),
+            ("mikel".to_string(), vec![k("C")]),
+        ];
+        let s = shared_root_keys(&per_user);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].fingerprint, "A");
+        assert_eq!(s[0].users, vec!["root", "deploy"]);
+        assert!(shared_root_keys(&per_user[1..]).is_empty());
     }
 }
