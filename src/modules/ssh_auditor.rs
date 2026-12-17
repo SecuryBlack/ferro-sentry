@@ -579,6 +579,8 @@ mod tests {
     /// El caso que lo motivó: cloud-init vuelve a abrir la contraseña en su
     /// drop-in, que sshd lee antes que el `PasswordAuthentication no` de
     /// sshd_config.
+    // Rutas Unix: en Windows `/var/www` no es absoluta y las rutas llevan `\\`.
+    #[cfg(unix)]
     #[test]
     fn drop_in_de_cloud_init_gana_a_sshd_config() {
         let d = tmpdir("cloudinit");
@@ -616,6 +618,8 @@ mod tests {
 
     /// Un `Include` al final no gana a lo que va antes, y un `Match` dentro de
     /// un incluido acaba con ese fichero.
+    // Rutas Unix: en Windows `/var/www` no es absoluta y las rutas llevan `\\`.
+    #[cfg(unix)]
     #[test]
     fn include_al_final_y_match_en_incluido() {
         let d = tmpdir("tail");

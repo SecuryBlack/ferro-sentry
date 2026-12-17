@@ -732,6 +732,8 @@ pub fn list_json(list: &[Canary]) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    // Rutas Unix: en Windows `/var/www` no es absoluta y las rutas llevan `\\`.
+    #[cfg(unix)]
     #[test]
     fn rutas_validas() {
         assert!(validate_path("/var/www/app/.env").is_ok());
