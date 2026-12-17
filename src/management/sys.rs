@@ -115,7 +115,12 @@ pub fn tail_lines(path: &str, n: usize, max_bytes: u64, max_line: usize) -> Vec<
 
 /// SHA-256 en hexadecimal; `None` si no se puede leer o pasa de `max_bytes`.
 pub fn sha256_file(path: &std::path::Path, max_bytes: u64) -> Option<String> {
-    let f = std::fs::File::open(path).ok()?;
+    sha256_of(std::fs::File::open(path).ok()?, max_bytes)
+}
+
+/// Igual que [`sha256_file`] pero de un fichero ya abierto (sin volver a
+/// resolver la ruta).
+pub fn sha256_of(f: std::fs::File, max_bytes: u64) -> Option<String> {
     if f.metadata().ok()?.len() > max_bytes {
         return None;
     }
@@ -139,14 +144,83 @@ pub fn now_iso() -> String {
 /// Directorio de estado del agente (el mismo que `known_logins.json`).
 pub const STATE_DIR: &str = "/var/lib/ferro-sentry";
 
-/// Escribe en un temporal y renombra, para no dejar un JSON a medias.
+/// Crea `dir` (y lo que falte) con permisos 0700 y, si es el directorio de
+/// estado o está dentro, deja 0700 también el que ya existía: ahí está qué
+/// ficheros son señuelos y la copia del firewall, y nada de eso lo tiene
+/// que poder leer `www-data`.
+pub fn ensure_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        if dir.starts_with(STATE_DIR) {
+            let mut d = Some(dir);
+            while let Some(cur) = d.filter(|c| c.starts_with(STATE_DIR)) {
+                let md = std::fs::symlink_metadata(cur)?;
+                if md.is_dir() && md.permissions().mode() & 0o077 != 0 {
+                    std::fs::set_permissions(cur, std::fs::Permissions::from_mode(0o700))?;
+                }
+                d = cur.parent();
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Al arrancar: el directorio de estado a 0700 aunque una versión anterior
+/// lo creara 0755.
+pub fn secure_state_dir() {
+    let dir = std::path::Path::new(STATE_DIR);
+    if dir.exists() {
+        if let Err(e) = ensure_private_dir(dir) {
+            tracing::warn!(error = %e, "no se pudo dejar {STATE_DIR} en 0700");
+        }
+    }
+}
+
+/// Escribe en un temporal (0600, sin seguir enlaces) y renombra, para no
+/// dejar un JSON a medias ni legible por otros usuarios.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(nofollow());
+    }
+    let mut f = opts.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        // Si el temporal ya existía, `mode` no se aplica.
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(target_os = "linux")]
+fn nofollow() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn nofollow() -> i32 {
+    0
 }
 
 #[cfg(test)]
@@ -170,5 +244,35 @@ mod tests {
         assert_eq!(r.stdout.trim(), "hola");
         assert!(run("sleep", &["5"], Duration::from_millis(200)).is_none());
         assert!(run("no-existe-este-binario", &[], Duration::from_secs(1)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escritura_atomica_privada() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fs-atomic-{}", std::process::id()));
+        let p = dir.join("sub").join("estado.json");
+        // Un temporal previo legible por todos no se hereda.
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p.with_extension("tmp"), "viejo").unwrap();
+        std::fs::set_permissions(
+            p.with_extension("tmp"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        write_atomic(&p, b"{}").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"{}");
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Un directorio nuevo sale 0700.
+        let q = dir.join("nuevo").join("x.json");
+        write_atomic(&q, b"1").unwrap();
+        let dmode = std::fs::metadata(q.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dmode, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -299,10 +299,8 @@ fn load_known_logins() -> Option<std::collections::BTreeSet<String>> {
 #[cfg(target_os = "linux")]
 fn save_known_logins(known: &std::collections::BTreeSet<String>) {
     let path = std::path::Path::new(KNOWN_LOGINS_PATH);
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(path, serde_json::to_vec(known).unwrap_or_default()));
+    let result =
+        crate::management::sys::write_atomic(path, &serde_json::to_vec(known).unwrap_or_default());
     if let Err(e) = result {
         tracing::warn!(error = %e, "auth_monitor: no se pudo guardar {}", KNOWN_LOGINS_PATH);
     }

@@ -93,6 +93,9 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
 
     let engine = Arc::new(EventEngine::new());
     tokio::spawn(live_watch(engine.clone(), output.clone()));
+    // Estado del agente (señuelos, cuarentena) solo para root.
+    #[cfg(target_os = "linux")]
+    management::sys::secure_state_dir();
     // Señuelos (CAN-FILE): fanotify/inotify en su propio hilo.
     #[cfg(target_os = "linux")]
     modules::canary::spawn(engine.clone(), output.clone());
