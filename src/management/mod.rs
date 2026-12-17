@@ -8,3 +8,6 @@
 //! es dueño de la remediación de su propio dominio (postura/EDR), no nexus.
 
 pub mod commands;
+
+pub mod compromise;
+pub mod sys;

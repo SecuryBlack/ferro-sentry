@@ -176,6 +176,11 @@ pub fn register(
         "crowdsec_install_collection",
         move |payload, _progress| async move { crowdsec::handle_install_collection(payload).await },
     );
+
+    // ─── Ángel de la guarda ───
+    registry.register("compromise_review", move |_payload, _progress| async move {
+        super::compromise::handle().await
+    });
 }
 
 mod update_now {
