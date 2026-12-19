@@ -1,6 +1,6 @@
 {
 "_format": "providers: nombre -> lista de CIDR (IPv4 o IPv6). Lo usa KEY-002 (root_login_from_ci). Regenerar con scripts/update-ci-ranges.sh.",
-"updated_at": "2026-12-17T21:31:08Z",
+"updated_at": "2026-12-19T12:06:21Z",
 "source": "https://api.github.com/meta (actions)",
 "providers": {
 "github_actions": [
