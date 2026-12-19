@@ -770,7 +770,7 @@ checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
 name = "ferro-sentry"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2662,8 +2662,8 @@ dependencies = [
 
 [[package]]
 name = "sb-agent-core"
-version = "0.4.3"
-source = "git+https://github.com/SecuryBlack/sb-agent-core.git?tag=v0.4.3#b1e8653453f3e4b839f6c94c676b9a072f1ae10b"
+version = "0.4.4"
+source = "git+https://github.com/SecuryBlack/sb-agent-core.git?tag=v0.4.4#449aa267d55dca24b4e329b4e0756e391d3ba2e6"
 dependencies = [
  "base64 0.22.1",
  "crossterm 0.28.1",
