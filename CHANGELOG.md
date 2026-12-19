@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-19
+
+### Security
+- **Release signing keys rotated**: sb-agent-core 0.4.4. The agent now only accepts updates signed with the new SecuryBlack release keys; the previous private keys were lost (not leaked). Versions up to 0.3.0 cannot update themselves to this one: reinstall once with the install script, and automatic updates work again from here. 0.3.0 was published unsigned and 0.3.1 was never published; its fix ships here.
+
 ## [0.3.1] - 2026-12-19
 
 ### Fixed
