@@ -5,7 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-19
+
+### Fixed
+- **System updates**: Updating the system from the panel (`os_upgrade`) no longer gets stuck on a package whose configuration file was edited on the server. dpkg asked which version to keep, nobody could answer, and it aborted, leaving the package unpacked and its service stopped; from then on every update on that server failed, including Ubuntu's own automatic ones. The agent now keeps the server's file (`--force-confdef --force-confold`), which also finishes packages already left half-configured. When an update does fail, the error shown in the panel names the package and the reason given by dpkg, instead of only `E: Sub-process /usr/bin/dpkg returned an error code (1)`.
+
+## [0.3.0] - 2026-12-19
 
 ### Added
 - **Databases without a password (DB-001)**: Redis, Memcached, MongoDB, Elasticsearch, PostgreSQL and MySQL/MariaDB on the server are tried locally without credentials. If one lets you in, the finding is critical when it listens beyond localhost and high otherwise. Nothing is read from the database.
@@ -23,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Databases without a password**: MySQL/MariaDB is tried with an invented user instead of `root`, so a failed try never counts towards locking out a real account, and PostgreSQL is tried as `postgres` only over loopback.
 
 ### Fixed
-- **System updates**: Updating the system from the panel (`os_upgrade`) no longer gets stuck on a package whose configuration file was edited on the server. dpkg asked which version to keep, nobody could answer, and it aborted, leaving the package unpacked and its service stopped; from then on every update on that server failed, including Ubuntu's own automatic ones. The agent now keeps the server's file (`--force-confdef --force-confold`), which also finishes packages already left half-configured. When an update does fail, the error shown in the panel names the package and the reason given by dpkg, instead of only `E: Sub-process /usr/bin/dpkg returned an error code (1)`.
 - **SSH audit**: Without root, the files are now read the way sshd reads them: each `Include` in its place and `Match` blocks not taken as global. Every SSH finding now says whether the value is effective (`sshd -T`) or read from files, and which file sets it, so a `50-cloud-init.conf` that turns password login back on is named in the finding.
 
 ## [0.2.33] - 2026-11-27
