@@ -354,6 +354,7 @@ mod os_upgrade {
     use super::*;
     use crate::modules::vuln_scanner;
     use serde::Deserialize;
+    use std::collections::VecDeque;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::Command;
@@ -368,6 +369,91 @@ mod os_upgrade {
 
     fn default_mode() -> String {
         "security_only".to_string()
+    }
+
+    /// Qué hace dpkg cuando un paquete trae un fichero de configuración
+    /// que en el servidor está modificado: quedarse con el del servidor
+    /// (`confold`), y con el del paquete solo si nadie lo había tocado
+    /// (`confdef`). Sin esto dpkg lo pregunta por la terminal aunque
+    /// `DEBIAN_FRONTEND` sea `noninteractive`; aquí no hay nadie para
+    /// contestar, así que aborta con «end of file on stdin at conffile
+    /// prompt» y deja el paquete desempaquetado y sin configurar (y su
+    /// servicio parado). A partir de ahí falla cada `apt-get` del servidor
+    /// hasta que alguien lo termina a mano. Con las opciones puestas, este
+    /// mismo `apt-get` termina también los paquetes que ya estuvieran así.
+    const APT_CONFFILE_OPTIONS: [&str; 4] = [
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+    ];
+
+    /// Líneas de stdout que se guardan para explicar un fallo.
+    const STDOUT_TAIL_LINES: usize = 200;
+    /// Tope del detalle de dpkg que viaja en el error.
+    const FAILURE_DETAIL_MAX_LINES: usize = 12;
+
+    /// Mensaje de error de un `apt-get` fallido. apt lanza dpkg en una
+    /// pseudoterminal y copia lo que escribe a su propio stdout, así que
+    /// en stderr solo queda «E: Sub-process /usr/bin/dpkg returned an
+    /// error code (1)», que no dice qué paquete falló ni por qué. Eso está
+    /// en stdout: se rescatan las líneas de error de dpkg (con la línea de
+    /// motivo que sigue a cada una) y la lista de paquetes afectados.
+    pub(super) fn failure_message<'a>(
+        stdout_tail: impl IntoIterator<Item = &'a String>,
+        stderr: &str,
+        status: &str,
+    ) -> String {
+        let mut detail: Vec<&str> = Vec::new();
+        // Líneas que quedan por copiar tal cual tras una cabecera.
+        let mut keep_next = 0usize;
+        let mut in_error_list = false;
+        for line in stdout_tail {
+            // El prompt de conffile no acaba en salto de línea, así que el
+            // error de dpkg puede llegar pegado detrás de él.
+            let line = match line.find("dpkg: error") {
+                Some(pos) => &line[pos..],
+                None => line.as_str(),
+            };
+            let trimmed = line.trim_end();
+            if trimmed.starts_with("dpkg: error")
+                || trimmed.starts_with("dpkg: dependency problems")
+            {
+                detail.push(trimmed);
+                keep_next = 1;
+                in_error_list = false;
+            } else if trimmed.starts_with("Errors were encountered while processing:") {
+                detail.push(trimmed);
+                keep_next = 0;
+                in_error_list = true;
+            } else if (keep_next > 0 || in_error_list)
+                && line.starts_with(' ')
+                && !trimmed.is_empty()
+            {
+                detail.push(trimmed);
+                keep_next = keep_next.saturating_sub(1);
+            } else {
+                keep_next = 0;
+                in_error_list = false;
+            }
+        }
+        // Un mismo paquete roto se repite en cada intento; con lo último basta.
+        if detail.len() > FAILURE_DETAIL_MAX_LINES {
+            detail.drain(..detail.len() - FAILURE_DETAIL_MAX_LINES);
+        }
+
+        let stderr = stderr.trim_end();
+        let mut message = detail.join("\n");
+        if !stderr.is_empty() {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            message.push_str(stderr);
+        }
+        if message.is_empty() {
+            message = format!("apt-get exited with {status}");
+        }
+        message
     }
 
     pub async fn handle(
@@ -408,7 +494,8 @@ mod os_upgrade {
         // contar, así lo que se aplica coincide con lo que se reportó.
         let mut cmd = Command::new("apt-get");
         cmd.env("DEBIAN_FRONTEND", "noninteractive")
-            .env("LANG", "C");
+            .env("LANG", "C")
+            .args(APT_CONFFILE_OPTIONS);
 
         if request.mode == "security_only" {
             let package_names = match vuln_scanner::list_security_package_names() {
@@ -433,7 +520,11 @@ mod os_upgrade {
             cmd.arg("dist-upgrade").arg("-y");
         }
 
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // Sin stdin: nadie va a contestar a una pregunta, así que quien
+        // pregunte tiene que fallar ya en vez de quedarse esperando.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         send(&progress, "applying", "Running apt-get", -1);
 
@@ -452,6 +543,7 @@ mod os_upgrade {
         let mut stderr_lines =
             BufReader::new(child.stderr.take().expect("stderr is piped")).lines();
         let mut packages_upgraded: u32 = 0;
+        let mut stdout_tail: VecDeque<String> = VecDeque::with_capacity(STDOUT_TAIL_LINES);
         let mut stderr_buf = String::new();
         let mut stdout_done = false;
         let mut stderr_done = false;
@@ -465,6 +557,10 @@ mod os_upgrade {
                                 packages_upgraded += 1;
                                 send(&progress, "applying", &format!("Configured {pkg}"), -1);
                             }
+                            if stdout_tail.len() == STDOUT_TAIL_LINES {
+                                stdout_tail.pop_front();
+                            }
+                            stdout_tail.push_back(line);
                         }
                         _ => stdout_done = true,
                     }
@@ -490,11 +586,7 @@ mod os_upgrade {
             return CommandOutcome {
                 success: false,
                 stdout: String::new(),
-                stderr: if stderr_buf.is_empty() {
-                    format!("apt-get exited with {status}")
-                } else {
-                    stderr_buf
-                },
+                stderr: failure_message(&stdout_tail, &stderr_buf, &status.to_string()),
                 exit_code: status.code().unwrap_or(1),
             };
         }
@@ -530,6 +622,74 @@ mod os_upgrade {
             })
             .to_string(),
         )
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod os_upgrade_tests {
+    use super::os_upgrade::failure_message;
+
+    const APT_ERR: &str = "E: Sub-process /usr/bin/dpkg returned an error code (1)\n";
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn rescues_conffile_prompt_error_from_stdout() {
+        // Salida real de un servidor con crowdsec a medio configurar.
+        let stdout = lines(
+            "Setting up crowdsec (1.8.3) ...\n\
+             \n\
+             Configuration file '/etc/crowdsec/config.yaml'\n\
+             \x20==> Modified (by you or by a script) since installation.\n\
+             \x20The default action is to keep your current version.\n\
+             *** config.yaml (Y/I/N/O/D/Z) [default=N] ? dpkg: error processing package crowdsec (--configure):\n\
+             \x20end of file on stdin at conffile prompt\n\
+             Setting up perl (5.38.2-3.2ubuntu0.9) ...\n\
+             Errors were encountered while processing:\n\
+             \x20crowdsec\n",
+        );
+        let msg = failure_message(&stdout, APT_ERR, "exit status: 100");
+        assert_eq!(
+            msg,
+            "dpkg: error processing package crowdsec (--configure):\n\
+             \x20end of file on stdin at conffile prompt\n\
+             Errors were encountered while processing:\n\
+             \x20crowdsec\n\
+             E: Sub-process /usr/bin/dpkg returned an error code (1)"
+        );
+    }
+
+    #[test]
+    fn keeps_plain_stderr_when_stdout_has_no_dpkg_error() {
+        let stdout = lines("Reading package lists...\nBuilding dependency tree...\n");
+        let msg = failure_message(
+            &stdout,
+            "E: Unable to locate package foo\n",
+            "exit status: 100",
+        );
+        assert_eq!(msg, "E: Unable to locate package foo");
+    }
+
+    #[test]
+    fn falls_back_to_exit_status_when_there_is_no_output() {
+        let msg = failure_message(&Vec::new(), "", "exit status: 100");
+        assert_eq!(msg, "apt-get exited with exit status: 100");
+    }
+
+    #[test]
+    fn caps_the_detail_and_keeps_the_last_lines() {
+        let mut text = String::new();
+        for i in 0..20 {
+            text.push_str(&format!(
+                "dpkg: error processing package pkg{i} (--configure):\n post-installation script subprocess returned error exit status 1\n"
+            ));
+        }
+        let msg = failure_message(&lines(&text), "", "exit status: 100");
+        assert_eq!(msg.lines().count(), 12);
+        assert!(msg.contains("pkg19"));
+        assert!(!msg.contains("pkg0 "));
     }
 }
 
