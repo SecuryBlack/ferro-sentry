@@ -93,6 +93,12 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
 
     let engine = Arc::new(EventEngine::new());
     tokio::spawn(live_watch(engine.clone(), output.clone()));
+    // Estado del agente (señuelos, cuarentena) solo para root.
+    #[cfg(target_os = "linux")]
+    management::sys::secure_state_dir();
+    // Señuelos (CAN-FILE): fanotify/inotify en su propio hilo.
+    #[cfg(target_os = "linux")]
+    modules::canary::spawn(engine.clone(), output.clone());
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600)); // Escaneo cada hora
 
     loop {
@@ -116,6 +122,24 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "Port Scanner falló");
+                    }
+                }
+
+                // ─── DB Exposure (bases de datos sin contraseña) ───
+                tracing::info!("Ejecutando DB Exposure…");
+                match modules::db_exposure::scan(&engine).await {
+                    Ok(findings) => {
+                        tracing::info!(count = findings.len(), "DB Exposure completado");
+                        for event in findings {
+                            if let Some(event) = engine.process(event).await {
+                                if let Err(e) = output.send(event).await {
+                                    tracing::error!(error = %e, "Error enviando evento de DB Exposure");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "DB Exposure falló");
                     }
                 }
 
@@ -296,6 +320,24 @@ async fn run(mut shutdown: tokio::sync::oneshot::Receiver<()>) {
                     }
                     Err(e) => {
                         tracing::error!(error = %e, "Secrets Auditor falló");
+                    }
+                }
+
+                // ─── Data Hygiene (volcados y copias olvidados) ───
+                tracing::info!("Ejecutando Data Hygiene…");
+                match modules::data_hygiene::scan(&engine).await {
+                    Ok(findings) => {
+                        tracing::info!(count = findings.len(), "Data Hygiene completado");
+                        for event in findings {
+                            if let Some(event) = engine.process(event).await {
+                                if let Err(e) = output.send(event).await {
+                                    tracing::error!(error = %e, "Error enviando evento de Data Hygiene");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "Data Hygiene falló");
                     }
                 }
 

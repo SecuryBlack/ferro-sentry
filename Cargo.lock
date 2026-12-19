@@ -770,13 +770,14 @@ checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
 name = "ferro-sentry"
-version = "0.2.33"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
  "dirs",
  "hostname",
+ "libc",
  "prost",
  "protoc-bin-vendored",
  "reqwest 0.12.28",

@@ -176,6 +176,36 @@ pub fn register(
         "crowdsec_install_collection",
         move |payload, _progress| async move { crowdsec::handle_install_collection(payload).await },
     );
+
+    // ─── Ángel de la guarda ───
+    registry.register("compromise_review", move |_payload, _progress| async move {
+        super::compromise::handle().await
+    });
+
+    registry.register("quarantine_enable", move |payload, _progress| async move {
+        super::quarantine::handle_enable(payload).await
+    });
+
+    registry.register(
+        "quarantine_disable",
+        move |_payload, _progress| async move { super::quarantine::handle_disable().await },
+    );
+
+    registry.register("forensic_snapshot", move |_payload, _progress| async move {
+        super::forensic::handle().await
+    });
+
+    registry.register("canary_deploy", move |payload, _progress| async move {
+        super::canary::handle_deploy(payload).await
+    });
+
+    registry.register("canary_list", move |_payload, _progress| async move {
+        super::canary::handle_list().await
+    });
+
+    registry.register("canary_remove", move |payload, _progress| async move {
+        super::canary::handle_remove(payload).await
+    });
 }
 
 mod update_now {

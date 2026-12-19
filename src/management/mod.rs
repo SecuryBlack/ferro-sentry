@@ -8,3 +8,9 @@
 //! es dueño de la remediación de su propio dominio (postura/EDR), no nexus.
 
 pub mod commands;
+
+pub mod canary;
+pub mod compromise;
+pub mod forensic;
+pub mod quarantine;
+pub mod sys;

@@ -1,4 +1,9 @@
+pub mod accounts;
 pub mod auth_monitor;
+pub mod canary;
+pub mod ci_ranges;
+pub mod data_hygiene;
+pub mod db_exposure;
 pub mod fim;
 pub mod firewall_auditor;
 pub mod intrusion_prevention_auditor;
@@ -6,8 +11,10 @@ pub mod permission_auditor;
 pub mod persistence_hunter;
 pub mod port_scanner;
 pub mod process_sentinel;
+pub mod procnet;
 pub mod secrets_auditor;
 pub mod ssh_auditor;
+pub mod sshkeys;
 pub mod ssl_auditor;
 pub mod vuln_scanner;
 

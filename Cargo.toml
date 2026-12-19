@@ -1,6 +1,6 @@
 [package]
 name = "ferro-sentry"
-version = "0.2.33"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "SecuryBlack server security agent (EDR + posture)"
@@ -25,6 +25,10 @@ sha2 = "0.10"
 
 tonic = { version = "0.12", features = ["tls", "tls-roots"] }
 prost = "0.13"
+
+# fanotify/inotify para los ficheros canario (ya venía por tokio).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 tonic-build = "0.12"
