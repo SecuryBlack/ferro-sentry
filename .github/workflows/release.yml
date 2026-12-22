@@ -14,6 +14,8 @@ jobs:
     with:
       binary-name: ferro-sentry
       windows-static-crt: true
+      # Sin esto el binario exige la glibc de ubuntu-latest (2.39) y no arranca en Debian 12.
+      glibc: "2.17"
       targets-json: |
         [
           {"target":"x86_64-unknown-linux-gnu","os":"ubuntu-latest","archive_ext":"tar.gz","cross":false},
