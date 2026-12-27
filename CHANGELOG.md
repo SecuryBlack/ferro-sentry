@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-27
+
+### Changed
+- **New login address (AUTH-002)**: SSH logins with a key from a CI runner (GitHub Actions) are now remembered by user and key instead of by address. Runners get a new address on every run, so every deployment raised a finding. Now only the first login of each key from CI does; the same key from any other address, or another key from CI, is still reported. After updating, expect one last finding per key already in use. A stolen CI key used from another runner is not reported by this rule.
+
 ## [0.3.4] - 2026-12-22
 
 ### Security
