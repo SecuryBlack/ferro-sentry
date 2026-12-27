@@ -158,13 +158,14 @@ pub async fn scan_live(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
         for login in content.lines().filter_map(parse_accepted) {
             // KEY-002 mira todos los accesos, no solo los de IP nueva: el
             // runner cambia de IP pero también repite.
-            if login.method == "publickey" {
-                if let Some(provider) = super::ci_ranges::lookup(&login.ip) {
-                    ci_logins.push((login.clone(), provider));
-                }
+            let provider = (login.method == "publickey")
+                .then(|| super::ci_ranges::lookup(&login.ip))
+                .flatten();
+            if let Some(provider) = &provider {
+                ci_logins.push((login.clone(), provider.clone()));
             }
-            if known_set.insert(login.key()) {
-                new_logins.push(login);
+            if known_set.insert(login.place(provider.as_deref())) {
+                new_logins.push((login, provider));
             }
         }
         if learn_only || !new_logins.is_empty() {
@@ -184,12 +185,22 @@ pub async fn scan_live(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
                 "auth_monitor: demasiados accesos nuevos, se avisa solo de los primeros"
             );
         }
-        for login in new_logins.into_iter().take(MAX_NEW_LOGIN_FINDINGS) {
+        for (login, provider) in new_logins.into_iter().take(MAX_NEW_LOGIN_FINDINGS) {
             // Con contraseña es peor: es lo que se roba y se reutiliza.
             let severity = if login.method == "password" {
                 Severity::High
             } else {
                 Severity::Medium
+            };
+            let summary = match &provider {
+                Some(p) => format!(
+                    "User '{}' logged in successfully via {} from {}, a {} runner address: first time this key is used from there on this server. Further logins with this key from {} will not be reported.",
+                    login.user, login.method, login.ip, p, p
+                ),
+                None => format!(
+                    "User '{}' logged in successfully via {} from {}, an address never seen for this user on this server.",
+                    login.user, login.method, login.ip
+                ),
             };
             let details = json!({
                 "rule_id": "AUTH-002",
@@ -198,10 +209,8 @@ pub async fn scan_live(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
                 "source_ip": login.ip,
                 "method": login.method,
                 "key_fingerprint": login.key_fingerprint,
-                "summary": format!(
-                    "User '{}' logged in successfully via {} from {}, an address never seen for this user on this server.",
-                    login.user, login.method, login.ip
-                ),
+                "ci_provider": provider,
+                "summary": summary,
                 "remediation": "If this was not you or your team, the credentials or SSH key may be stolen: kill the session, remove the key or change the password, and review what was done (last, auth.log, shell history)."
             });
             findings.push(
@@ -277,7 +286,8 @@ pub async fn scan_live(engine: &EventEngine) -> Result<Vec<SecurityEvent>> {
     Ok(findings)
 }
 
-/// Pares `usuario@ip` que ya han entrado alguna vez. En disco, no en memoria:
+/// Sitios (`AcceptedLogin::place`: `usuario@ip`, o usuario, CI y clave) desde
+/// los que ya se ha entrado alguna vez. En disco, no en memoria:
 /// si no, cada reinicio o autoactualización del agente daría todas las IPs
 /// por nuevas. `None` = fichero ausente (primera vez en este servidor).
 #[cfg(target_os = "linux")]
@@ -319,6 +329,18 @@ struct AcceptedLogin {
 impl AcceptedLogin {
     fn key(&self) -> String {
         format!("{}@{}", self.user, self.ip)
+    }
+
+    /// Con qué se compara para saber si el acceso es nuevo. Normalmente la IP;
+    /// los runners de CI estrenan IP en cada ejecución, así que ahí cuenta la
+    /// clave: avisa la primera vez que entra desde ese proveedor y no más. Esa
+    /// clave desde otra parte, u otra clave desde el mismo CI, sigue avisando.
+    /// A cambio, una clave de CI robada y usada desde otro runner no avisa.
+    fn place(&self, ci_provider: Option<&str>) -> String {
+        match (ci_provider, &self.key_fingerprint) {
+            (Some(provider), Some(key)) => format!("{}@ci:{}:{}", self.user, provider, key),
+            _ => self.key(),
+        }
     }
 }
 
@@ -383,6 +405,43 @@ mod tests {
             parse_accepted("sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2").is_none()
         );
         assert!(parse_accepted("sudo: Accepted something weird").is_none());
+    }
+
+    #[test]
+    fn el_ci_avisa_solo_la_primera_vez_por_clave() {
+        let login = |user: &str, ip: &str, key: Option<&str>| AcceptedLogin {
+            user: user.into(),
+            ip: ip.into(),
+            method: if key.is_some() {
+                "publickey"
+            } else {
+                "password"
+            }
+            .into(),
+            key_fingerprint: key.map(Into::into),
+        };
+        let gh = Some("github_actions");
+        let (a, b) = (Some("ED25519 SHA256:aaa"), Some("ED25519 SHA256:bbb"));
+        let mut known = std::collections::BTreeSet::new();
+        let mut is_new = |l: AcceptedLogin, ci: Option<&str>| known.insert(l.place(ci));
+
+        // Cada despliegue llega desde otra IP: solo cuenta el primero.
+        assert!(is_new(login("deployer", "4.148.0.1", a), gh));
+        assert!(!is_new(login("deployer", "20.1.2.3", a), gh));
+        assert!(!is_new(login("deployer", "4.148.0.1", a), gh));
+        // Otra clave, otro usuario u otro proveedor desde CI.
+        assert!(is_new(login("deployer", "20.1.2.3", b), gh));
+        assert!(is_new(login("root", "20.1.2.3", a), gh));
+        assert!(is_new(login("deployer", "20.1.2.3", a), Some("otro")));
+        // La clave de CI desde fuera, y una contraseña desde un runner ya visto.
+        assert!(is_new(login("deployer", "203.0.113.7", a), None));
+        assert!(!is_new(login("deployer", "203.0.113.7", a), None));
+        assert!(is_new(login("deployer", "4.148.0.1", None), None));
+        // Sin huella en el log no hay clave que recordar: manda la IP.
+        assert_eq!(
+            login("deployer", "4.148.0.1", None).place(gh),
+            "deployer@4.148.0.1"
+        );
     }
 
     #[test]
