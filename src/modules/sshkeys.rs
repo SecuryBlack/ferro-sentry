@@ -48,8 +48,19 @@ fn split_respecting_quotes(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
+    let mut escaped = false;
     for c in line.chars() {
+        // Como sshd: `\"` dentro de las comillas no las cierra.
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match c {
+            '\\' if quoted => {
+                escaped = true;
+                cur.push(c);
+            }
             '"' => {
                 quoted = !quoted;
                 cur.push(c);
@@ -141,6 +152,9 @@ mod tests {
              from=\"10.0.0.0/8\",command=\"echo hola mundo\" ssh-ed25519 {ED} ci deploy\n\
              basura sin clave\n"
         );
+        // Unas comillas escapadas no cuelan otra clave como si fuera la buena.
+        let tricky = format!("command=\"\\\" ssh-rsa AAAA \\\"\" ssh-ed25519 {ED} x");
+        assert_eq!(parse_authorized_keys(&tricky)[0].comment, "x");
         let keys = parse_authorized_keys(&content);
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].key_type, "ssh-ed25519");

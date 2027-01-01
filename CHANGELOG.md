@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2027-01-01
+
+### Changed
+- **SSH key changes (FIM-001)**: FerroSentry now compares the keys in each `authorized_keys`, not just the file hash, and reports which ones changed (fingerprint and comment). An added key is `critical`; a change that only removes keys is `low`. Anything else, such as different options on a known key or a line it cannot read, stays `high`. Each kind of change has its own finding, so removing a key does not overwrite an open finding about an added one.
+
+### Fixed
+- **File integrity**: a second change to the same file within the same hour was discarded as a duplicate. It is now reported.
+
 ## [0.3.5] - 2026-12-27
 
 ### Changed

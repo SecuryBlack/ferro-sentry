@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Info,
@@ -47,6 +47,15 @@ impl SecurityEvent {
                     .get("reboot_required")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+            ),
+            // Cada cambio de un fichero es un suceso distinto: sin el hash, una
+            // segunda clave añadida en la misma hora se descartaría.
+            _ if self.module == "fim" => format!(
+                ":{}",
+                self.details
+                    .get("actual_hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
             ),
             _ => String::new(),
         };
