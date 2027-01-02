@@ -12,7 +12,7 @@ SecuryBlack is a hosted panel for server metrics, security findings and alerts. 
 
 Follow the agent-specific installation and configuration instructions below. Use the hosted panel to obtain connection settings for your server.
 
-[![Website](https://img.shields.io/badge/Website-ferrosentry.dev-F43F5E?style=flat-square)](https://ferrosentry.dev)
+[![Website](https://img.shields.io/badge/Website-securyblack.com-F43F5E?style=flat-square)](https://securyblack.com/en/agents/ferrosentry)
 [![Ecosystem](https://img.shields.io/badge/Ecosystem-SecuryBlack-33E1BF?style=flat-square)](https://securyblack.com)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
@@ -86,13 +86,13 @@ Use the install command from the panel. It installs Nexus Agent, which runs this
 ### Standalone
 
 ```bash
-curl -fsSL https://install.ferrosentry.dev | sudo bash
+curl -fsSL https://install.securyblack.com/ferrosentry | sudo bash
 ```
 
 Windows (PowerShell as Administrator):
 
 ```powershell
-irm https://install.ferrosentry.dev | iex
+irm https://install.securyblack.com/ferrosentry | iex
 ```
 
 Check it with `journalctl -u ferro-sentry -f`.
@@ -111,10 +111,10 @@ FerroSentry is the security pillar of the SecuryBlack modular agent suite:
 
 | Agent | Core Focus | Official Website | Repository |
 | :--- | :--- | :--- | :--- |
-| **OxiPulse** | Server telemetry and OTLP metrics | [oxipulse.dev](https://oxipulse.dev) | [securyblack/oxi-pulse](https://github.com/securyblack/oxi-pulse) |
-| **FerroSentry** | Security audits, firewall and fail2ban/CrowdSec management | [ferrosentry.dev](https://ferrosentry.dev) | [securyblack/ferro-sentry](https://github.com/securyblack/ferro-sentry) |
-| **CromoForge** | Docker containers, logs & PostgreSQL management | [cromoforge.dev](https://cromoforge.dev) | [securyblack/cromo-forge](https://github.com/securyblack/cromo-forge) |
-| **TitanVault** | Streaming backups (restore workflow not verified) | [titanvault.dev](https://titanvault.dev) | [securyblack/titan-vault](https://github.com/securyblack/titan-vault) |
+| **OxiPulse** | Server telemetry and OTLP metrics | [securyblack.com](https://securyblack.com/en/agents/oxipulse) | [securyblack/oxi-pulse](https://github.com/securyblack/oxi-pulse) |
+| **FerroSentry** | Security audits, firewall and fail2ban/CrowdSec management | [securyblack.com](https://securyblack.com/en/agents/ferrosentry) | [securyblack/ferro-sentry](https://github.com/securyblack/ferro-sentry) |
+| **CromoForge** | Docker containers, logs & PostgreSQL management | [securyblack.com](https://securyblack.com/en/agents/cromoforge) | [securyblack/cromo-forge](https://github.com/securyblack/cromo-forge) |
+| **TitanVault** | Streaming backups (restore workflow not verified) | [securyblack.com](https://securyblack.com/en/agents/titanvault) | [securyblack/titan-vault](https://github.com/securyblack/titan-vault) |
 
 All agents can be centrally managed with unified observability by connecting them to [SecuryBlack Cloud](https://securyblack.com).
 
