@@ -1,9 +1,9 @@
 # Ferro-Sentry — Windows Install Script
-# Usage (generic):     irm https://install.ferrosentry.dev | iex
-# Usage (SecuryBlack): irm https://install.ferrosentry.dev | iex -Endpoint api.securyblack.com -Token <TOKEN>
+# Usage (generic):     irm https://install.securyblack.com/ferrosentry | iex
+# Usage (SecuryBlack): irm https://install.securyblack.com/ferrosentry | iex -Endpoint api.securyblack.com -Token <TOKEN>
 #
 # Or with explicit params:
-#   $script = irm https://install.ferrosentry.dev
+#   $script = irm https://install.securyblack.com/ferrosentry
 #   & ([scriptblock]::Create($script)) -Endpoint "https://api.securyblack.com" -Token "tok_abc123"
 [CmdletBinding()]
 param(

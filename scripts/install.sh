@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Ferro-Sentry — Install script
-# Usage (generic):    curl -fsSL https://install.ferrosentry.dev | bash
+# Usage (generic):    curl -fsSL https://install.securyblack.com/ferrosentry | bash
 # With SecuryBlack:  installed by Nexus Agent, which runs this script with --mode agent
 #                     (events go to Nexus on 127.0.0.1:4317).
 set -euo pipefail
